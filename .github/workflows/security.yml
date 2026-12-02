@@ -29,7 +29,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Scan Cargo.lock for known vulnerabilities
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit workspace dependencies
+        run: cargo audit
+
+      - name: Audit fuzz dependencies
+        run: cargo audit --file fuzz/Cargo.lock
