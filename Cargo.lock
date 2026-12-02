@@ -213,9 +213,9 @@ dependencies = [
 
 [[package]]
 name = "apace-dom"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee1ee2b1b7c6e8e6f500dcb30b5f2d45ba7474356e2b63709d3e382e2ed17463"
+checksum = "e3d3584389ccc9772849c3170faeaafa7b2d801ad26ab691d6aecbadcf1294a0"
 dependencies = [
  "accesskit",
  "anyrender",
@@ -259,9 +259,9 @@ dependencies = [
 
 [[package]]
 name = "apace-paint"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d39334db3c4b2e8a17373cf848aad2fb974a90fa91ec49c96aaa0bc6e164670"
+checksum = "29a5097158232f5c7317c6ad29e1e152814b5f195fe3194b4c1aa23aa39a7eeb"
 dependencies = [
  "anyrender",
  "apace-dom",
@@ -280,9 +280,9 @@ dependencies = [
 
 [[package]]
 name = "apace-shell"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "235324d57a5e35da6d239844c2b92c1e13c832a1d4467271ff42ccd97d56cabc"
+checksum = "e47dea4beb03949847ee48328843abb855fee63ec1f77f5e3c49f9133a9ff57e"
 dependencies = [
  "android-activity",
  "anyrender",
@@ -300,9 +300,9 @@ dependencies = [
 
 [[package]]
 name = "apace-traits"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf8b98e59d3309bae184558e638a7cf5131f1d76180eb1fa343b77287e0da55f"
+checksum = "2c892f2710090d6d4ffdf4cc18629edb6c2a9bdf9248ff230e6e52dabb2d61ba"
 dependencies = [
  "atomic_refcell",
  "bitflags 2.13.2",
@@ -317,9 +317,9 @@ dependencies = [
 
 [[package]]
 name = "apace_debug_timer"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3911b83053f00030130518df1a41622f68dbcfbb45752034a8c47b0b7c78d886"
+checksum = "3720683d56424de0a55bd127155c05de30bbb68da5345256d65114f15ae924f8"
 
 [[package]]
 name = "app_units"
@@ -1439,9 +1439,18 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "font-types"
-version = "0.11.3"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b38ad915f6dadd993ced50848a8291a543bd41ca62bc10740d5e64e2ab4cfd7"
+checksum = "39a654f404bbcbd48ea58c617c2993ee91d1cb63727a37bf2323a4edeed1b8c5"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
+name = "font-types"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1e4d2d0cf79d38430cc9dc9aadec84774bff2e1ba30ae2bf6c16cfce9385a23"
 dependencies = [
  "bytemuck",
 ]
@@ -1711,9 +1720,9 @@ dependencies = [
 
 [[package]]
 name = "glory"
-version = "0.7.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bd3145940910f82a153c99a3ee23dc924348779b0e6e88c99898ff8c6de80e5"
+checksum = "c2c2f8b4671eb5cdbdf735bc8e26e7c60794b960275a69c357e7f6fba16f802d"
 dependencies = [
  "glory-apace",
  "glory-core",
@@ -1725,9 +1734,9 @@ dependencies = [
 
 [[package]]
 name = "glory-apace"
-version = "0.7.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f37ed02188da28bebcc578bef174eb91ce17bc78c14d32f6b08ff4b88e8476d"
+checksum = "0e5101ee3254495735d5c83567fef5bd65fe32aab0e231ad6517954785c4884a"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -1751,18 +1760,18 @@ dependencies = [
 
 [[package]]
 name = "glory-core"
-version = "0.7.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3e475d59770a922eb940c79cf9feecddf43d9f9a4019e22fa6df814ede06299"
+checksum = "a678cc11c87829b40c4583cd43f13d3b1641b8f6eaeccf6ddc1718f215569cd4"
 dependencies = [
  "glory-render",
 ]
 
 [[package]]
 name = "glory-html"
-version = "0.7.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f7867f085136e703e2e539c64e14f29d339149bf8cd099bb22838b5dc88d689"
+checksum = "12dbcc84aac4b11d56182bff7a72c2964bf944c3f9812614bfb36377876c0545"
 dependencies = [
  "glory-render",
  "glory-style",
@@ -1770,24 +1779,24 @@ dependencies = [
 
 [[package]]
 name = "glory-render"
-version = "0.7.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2628b7d4c96cce62e6adb7555289bae07dace266839da90defb70a9eefb073cd"
+checksum = "4aa9ecb5ba459fa1934b6a5da43ba3a84204880f64c58dcf095eaa1bb59d4b44"
 dependencies = [
  "glory-style",
 ]
 
 [[package]]
 name = "glory-style"
-version = "0.7.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d28b3ddc414138e0d745d3e58eec24171938fb58d92c6e5fbcf73bf37e01f3a"
+checksum = "bf59a589903683a1dbfb707e51abd8b2f4c1435438f358cdc36c4a519d0bf17e"
 
 [[package]]
 name = "glory-ui"
-version = "0.7.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20c2f12acaf8eccccc5c7a86446ce8e92afae8b1bdc69a31deb0cc8afd0b37cd"
+checksum = "3a1ce41510c4f7feee04ccfa40f815694075bad122e630a509dec7e67699b73b"
 dependencies = [
  "glory-core",
  "glory-render",
@@ -1906,6 +1915,17 @@ checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
  "foldhash 0.1.5",
  "serde",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash 0.2.0",
 ]
 
 [[package]]
@@ -2495,9 +2515,9 @@ dependencies = [
 
 [[package]]
 name = "jpeg-encoder"
-version = "0.7.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+checksum = "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5"
 
 [[package]]
 name = "js-sys"
@@ -2523,6 +2543,18 @@ dependencies = [
  "serde",
  "serde_json",
  "simple_asn1",
+]
+
+[[package]]
+name = "kartis"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4b00a6645f2b74e4c27ef067bbaa44af69d85a726dd5fc2304823e35bbe51ab"
+dependencies = [
+ "glory",
+ "libm",
+ "spade",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -3695,13 +3727,23 @@ dependencies = [
 
 [[package]]
 name = "read-fonts"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6717cf23b488adf64b9d711329542ba34de147df262370221940dfabc2c91358"
+dependencies = [
+ "bytemuck",
+ "font-types 0.10.1",
+]
+
+[[package]]
+name = "read-fonts"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b634fabf032fab15307ffd272149b622260f55974d9fad689292a5d33df02e5"
 dependencies = [
  "bytemuck",
  "core_maths",
- "font-types 0.11.3",
+ "font-types 0.11.0",
 ]
 
 [[package]]
@@ -3893,6 +3935,12 @@ dependencies = [
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "robust"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
 
 [[package]]
 name = "roxmltree"
@@ -4246,9 +4294,9 @@ dependencies = [
 
 [[package]]
 name = "sapid"
-version = "0.7.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11b597a93e13dbb345e527b49e0aaa4fd7b10ce15d68c7a0a158752007d7aea1"
+checksum = "ef01ef7201eaf114f02457359d9304232bc4201b788dc45fdf56a8e734198e43"
 dependencies = [
  "glory",
 ]
@@ -4679,6 +4727,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "glory",
+ "kartis",
  "log",
  "png",
  "sapid",
@@ -4709,6 +4758,16 @@ dependencies = [
  "sivgo-render",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "skrifa"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c31071dedf532758ecf3fed987cdb4bd9509f900e026ab684b4ecb81ea49841"
+dependencies = [
+ "bytemuck",
+ "read-fonts 0.35.0",
 ]
 
 [[package]]
@@ -4846,6 +4905,18 @@ dependencies = [
  "kurbo",
  "peniko",
  "softbuffer",
+]
+
+[[package]]
+name = "spade"
+version = "2.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9699399fd9349b00b184f5635b074f9ec93afffef30c853f8c875b32c0f8c7fa"
+dependencies = [
+ "hashbrown 0.16.1",
+ "num-traits",
+ "robust",
+ "smallvec",
 ]
 
 [[package]]
@@ -5050,9 +5121,9 @@ dependencies = [
 
 [[package]]
 name = "stylo_takia"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1ba68c229f31824b9e0c81baafd2d30d2dafd94d60af358590acc7670426e80"
+checksum = "3390431d97da754766e68fcb87e328db2d2aa801ac42fe648d5edf1a82df0848"
 dependencies = [
  "bitflags 2.13.2",
  "stylo",
@@ -5090,11 +5161,11 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swash"
-version = "0.2.10"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
+checksum = "47846491253e976bdd07d0f9cc24b7daf24720d11309302ccbbc6e6b6e53550a"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.37.0",
  "yazi",
  "zeno",
 ]
@@ -5163,9 +5234,9 @@ dependencies = [
 
 [[package]]
 name = "takia"
-version = "0.15.1"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27043cb54eecc8a53e368e69fd0d0898d0357ee76e0fdcdeae908ba1c7e005f0"
+checksum = "60c0faabb683f723fd0ecda991d49bad555a3d98e7d0418e186790e965146781"
 dependencies = [
  "serde",
  "slotmap",
@@ -6279,9 +6350,9 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wingy"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "458da50acd0c7180c9f6f45bb3d6e86c3895c267794a0f40e24f4f18f9cbc4dc"
+checksum = "c1844c42d4fb32de8031412b63954ed47fa02ad1345cca92df5392f7dfe8cfb4"
 dependencies = [
  "bitflags 2.13.2",
  "cfg_aliases",
@@ -6306,9 +6377,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-android"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ececbc09c3e00a27d07c261c2677333372c4d37bb73bf197d0b5eda3c7a6965"
+checksum = "a2824a0afbd1a4a780c5b8a5f6492939e3697d70550821056062a5f0f47625a3"
 dependencies = [
  "android-activity",
  "bitflags 2.13.2",
@@ -6322,9 +6393,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-appkit"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4012f71d212864325dbca63814c2c36e0f61eb4e188af3cf291e62508895ec80"
+checksum = "b9a2c6ff9902fd159316b874b0dc70110c7ddb9fd926694b01bbffb331296dac"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
@@ -6345,9 +6416,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-common"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8d800e0ce13c55e9961aa2d01d43e2f58771e85f9d7ee67a3b6df6e5291e9d6"
+checksum = "eb250ec6fb395290c09a9e66ebf81ad2a003a112fe5f1eb1bad8a2feb4904ee5"
 dependencies = [
  "block2",
  "memmap2",
@@ -6364,9 +6435,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-core"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bcc321a840a4d3ab0f054e4236241e613b30dd14c144514d38ecaf118b10331d"
+checksum = "ea8beafecdf86ac614cd586e603c1503392e4d7a4d253848d2624f35b740a6e8"
 dependencies = [
  "bitflags 2.13.2",
  "cursor-icon",
@@ -6379,15 +6450,15 @@ dependencies = [
 
 [[package]]
 name = "wingy-dpi"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7367d66b6eaa819f75ffb756d7cda4edcb017324c9ff8bd3b3209cc2330d6c32"
+checksum = "a7677dee36ea5e439e3b66deea043d395da87f562d1cc726e793c68911d109ce"
 
 [[package]]
 name = "wingy-orbital"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4b17fb50dd18e294b8ba794464b70deb0541eb7eeeeabf09b067b82dd689ee3"
+checksum = "7dbd0f4596905384d97c7dd1f98f1e708579b7d4943edb550b2532addb692800"
 dependencies = [
  "bitflags 2.13.2",
  "libredox 0.2.0",
@@ -6402,9 +6473,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-uikit"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "384296fe636dcedbaa74a52a9b21e946b2c8b88dcfb0462efbbff80380f2109b"
+checksum = "d24bc7f189561beac3c58f7f4c08fda80d9c938db761ff18c36cbd53f07e770d"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
@@ -6423,9 +6494,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-wayland"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1158a7569c4217c1c1d7001f11673bae956ae8ef7fb1c498cbab9718e6fd6d0"
+checksum = "45954de13529d48ea341e023363306c9bcec1c762d0327405e03152d3280cdc2"
 dependencies = [
  "bitflags 2.13.2",
  "calloop",
@@ -6451,9 +6522,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-web"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "818f45ccf1c07ffbeff5bda743efd701e3399b2a8b37499f7fd5f610926247a0"
+checksum = "5fec2b3b198e6ceff17f2dc2bbf931a92c0cdf4dd83bcef0704d2b3685511209"
 dependencies = [
  "atomic-waker",
  "bitflags 2.13.2",
@@ -6474,9 +6545,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-win32"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe8a82d1d0a11de459410012532df07490916bbd4b326dbca05567d6c660b960"
+checksum = "03486b8d9751547b0ef3afc67f93d56a45fc09092b080d1ca315c995a44d3bd4"
 dependencies = [
  "bitflags 2.13.2",
  "cursor-icon",
@@ -6493,9 +6564,9 @@ dependencies = [
 
 [[package]]
 name = "wingy-x11"
-version = "0.31.1"
+version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c3cb6f9421e08f070aae33f842ebd45f4c4e84ff56d3d6df86a6f123693e08"
+checksum = "ed924cfa47a9b53127bb301f8aa4b2fbf1e8f121d2620d0c89489f2acce46b5c"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -6647,9 +6718,9 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xxhash-rust"
-version = "0.8.19"
+version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yasna"
@@ -6812,9 +6883,9 @@ dependencies = [
 
 [[package]]
 name = "zstd-safe"
-version = "7.3.0"
+version = "7.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64d80649ab6db9d9f6f9c80a40becd948eda4714a0a5ac8c4d157a32231c7882"
+checksum = "1c8ea04668f5de8d8d51051714ba560c9536519cadcdb8829bba4fe2ad159b03"
 dependencies = [
  "zstd-sys",
 ]
