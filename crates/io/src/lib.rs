@@ -347,26 +347,8 @@ pub fn export_png(
 ) -> Result<(), IoError> {
     log::debug!("Exporting PNG {}x{} to {}", width, height, path.display());
 
-    // 1. Render to premultiplied RGBA pixel buffer.
-    let premultiplied = sivgo_render::render_document_to_pixmap(doc, width, height);
-
-    // 2. Convert from premultiplied alpha to straight alpha.
-    //    PNG stores straight (non-premultiplied) alpha, but the renderer
-    //    produces premultiplied RGBA.  We must undo the premultiplication.
-    let mut pixels = premultiplied;
-    for chunk in pixels.as_chunks_mut::<4>().0 {
-        let a = chunk[3] as u16;
-        if a == 0 {
-            chunk[0] = 0;
-            chunk[1] = 0;
-            chunk[2] = 0;
-        } else if a < 255 {
-            chunk[0] = ((chunk[0] as u16 * 255 + a / 2) / a).min(255) as u8;
-            chunk[1] = ((chunk[1] as u16 * 255 + a / 2) / a).min(255) as u8;
-            chunk[2] = ((chunk[2] as u16 * 255 + a / 2) / a).min(255) as u8;
-        }
-        // a == 255: already correct, nothing to do.
-    }
+    let mut pixels = render_transparent(doc, (width, height), (width, height));
+    sivgo_render::unpremultiply_rgba(&mut pixels);
 
     // 3. Encode as PNG and write to file.
     let file = fs::File::create(path)?;
@@ -809,6 +791,21 @@ fn drawing_area(doc: &sivgo_dom::SvgDocument) -> Result<(f64, f64, f64, f64), Io
 // Render helper (area + DPI aware)
 // ---------------------------------------------------------------------------
 
+fn render_transparent(
+    doc: &sivgo_dom::SvgDocument,
+    surface: (u32, u32),
+    viewport: (u32, u32),
+) -> Vec<u8> {
+    let mut backend = sivgo_render::TinySkiaBackend::new(surface.0, surface.1);
+    sivgo_render::DocumentRenderer::render_to_surface(
+        doc,
+        &mut backend,
+        viewport,
+        sivgo_dom::Color::TRANSPARENT,
+    );
+    backend.into_pixels()
+}
+
 /// Render the document into premultiplied RGBA pixels, honouring the
 /// requested area and DPI.
 ///
@@ -823,16 +820,20 @@ fn render_with_area(
 ) -> Result<(Vec<u8>, u32, u32), IoError> {
     let (ax, ay, _aw, _ah, pixel_w, pixel_h) = resolve_area_and_size(doc, area, dpi)?;
 
+    let (_, _, page_w, page_h) = page_area(doc)?;
+    let viewport = (
+        page_w.round().max(1.0) as u32,
+        page_h.round().max(1.0) as u32,
+    );
     let needs_crop = !matches!(area, ExportArea::Page);
 
     let (pixels, out_w, out_h) = if needs_crop {
         // Render the full page at DPI-scaled size, then crop.
-        let (_, _, page_w, page_h) = page_area(doc)?;
         let scale = dpi / SVG_DEFAULT_DPI;
         let full_w = (page_w * scale).round().max(1.0) as u32;
         let full_h = (page_h * scale).round().max(1.0) as u32;
 
-        let full_pixels = sivgo_render::render_document_to_pixmap(doc, full_w, full_h);
+        let full_pixels = render_transparent(doc, (full_w, full_h), viewport);
 
         // Crop coordinates in pixel space.
         let crop_x = ((ax * scale).round() as i64).max(0) as u32;
@@ -861,7 +862,7 @@ fn render_with_area(
 
         (cropped, crop_w, crop_h)
     } else {
-        let pixels = sivgo_render::render_document_to_pixmap(doc, pixel_w, pixel_h);
+        let pixels = render_transparent(doc, (pixel_w, pixel_h), viewport);
         (pixels, pixel_w, pixel_h)
     };
 
@@ -915,24 +916,6 @@ fn composite_background(premultiplied: &[u8], bg: [u8; 4]) -> Vec<u8> {
 // Premultiplied → straight alpha helpers (shared)
 // ---------------------------------------------------------------------------
 
-/// Convert premultiplied RGBA to straight RGBA (for PNG/WebP).
-fn premultiplied_to_straight_rgba(premultiplied: &[u8]) -> Vec<u8> {
-    let mut pixels = premultiplied.to_vec();
-    for chunk in pixels.as_chunks_mut::<4>().0 {
-        let a = chunk[3] as u16;
-        if a == 0 {
-            chunk[0] = 0;
-            chunk[1] = 0;
-            chunk[2] = 0;
-        } else if a < 255 {
-            chunk[0] = ((chunk[0] as u16 * 255 + a / 2) / a).min(255) as u8;
-            chunk[1] = ((chunk[1] as u16 * 255 + a / 2) / a).min(255) as u8;
-            chunk[2] = ((chunk[2] as u16 * 255 + a / 2) / a).min(255) as u8;
-        }
-    }
-    pixels
-}
-
 /// Convert premultiplied RGBA to straight RGB composited on white (for JPEG).
 fn premultiplied_to_rgb_on_white(premultiplied: &[u8]) -> Vec<u8> {
     let pixel_count = premultiplied.len() / 4;
@@ -970,7 +953,8 @@ pub fn export_with_config(
         render_with_area(doc, &config.area, config.dpi, config.background)?;
 
     // Encode as PNG (straight alpha).
-    let straight = premultiplied_to_straight_rgba(&premultiplied);
+    let mut straight = premultiplied;
+    sivgo_render::unpremultiply_rgba(&mut straight);
 
     let mut png_buf: Vec<u8> = Vec::new();
     {
@@ -1107,7 +1091,8 @@ fn batch_export_one(doc: &sivgo_dom::SvgDocument, item: &BatchExportItem) -> Res
         ExportFormat::WebP { quality } => {
             let (premultiplied, width, height) =
                 render_with_area(doc, &item.area, SVG_DEFAULT_DPI, None)?;
-            let straight = premultiplied_to_straight_rgba(&premultiplied);
+            let mut straight = premultiplied;
+            sivgo_render::unpremultiply_rgba(&mut straight);
 
             // Composite on white (WebP lossy has no transparency).
             let mut rgba_white = Vec::with_capacity(straight.len());
@@ -1642,40 +1627,34 @@ mod tests {
     }
 
     #[test]
-    fn export_with_config_with_background() {
-        let doc = test_doc();
-
-        // Export with a solid blue background.
-        // Note: the renderer clears to opaque white before drawing, so the
-        // background composite only affects truly transparent pixels.  For
-        // this test we verify the function succeeds and produces valid
-        // PNG output with the expected dimensions.
-        let config = ExportConfig {
-            area: ExportArea::Page,
-            dpi: 96.0,
-            background: Some([0, 0, 255, 255]), // blue
-        };
-        let png_data = export_with_config(&doc, &config).expect("background export failed");
-        assert!(!png_data.is_empty());
-
-        // Verify it is a valid PNG with correct dimensions.
-        let decoder = png::Decoder::new(std::io::Cursor::new(&png_data));
-        let mut reader = decoder.read_info().unwrap();
-        let info = reader.info();
-        assert_eq!(info.width, 100);
-        assert_eq!(info.height, 100);
-
-        // Verify we can decode pixel data.
-        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-        let frame = reader.next_frame(&mut buf).unwrap();
-        let pixels = &buf[..frame.buffer_size()];
-        assert_eq!(pixels.len(), 100 * 100 * 4, "expected RGBA pixel data");
-
-        // The center pixel (50,50) should still be red (from the rect).
-        let idx = (50 * 100 + 50) * 4;
-        assert_eq!(pixels[idx], 255, "red channel at center");
-        assert_eq!(pixels[idx + 1], 0, "green channel at center");
-        assert_eq!(pixels[idx + 2], 0, "blue channel at center");
+    fn export_background_and_half_transparent_ink_match_decoded_png() {
+        let doc = sivgo_dom::parse_svg(
+            r#"<svg width="8" height="4"><rect x="2" width="2" height="4" fill="red" fill-opacity="0.5"/></svg>"#,
+        ).unwrap();
+        for (background, paper, ink) in [
+            (None, [0, 0, 0, 0], [255, 0, 0, 128]),
+            (Some([0, 0, 255, 255]), [0, 0, 255, 255], [128, 0, 127, 255]),
+            (Some([0, 0, 255, 128]), [0, 0, 255, 128], [170, 0, 85, 192]),
+        ] {
+            let config = ExportConfig {
+                area: ExportArea::Page,
+                dpi: 192.0,
+                background,
+            };
+            let png = export_with_config(&doc, &config).unwrap();
+            let pixels = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(pixels.dimensions(), (16, 8));
+            assert_eq!(pixels.get_pixel(0, 0).0, paper);
+            for (actual, expected) in pixels.get_pixel(6, 4).0.iter().zip(ink) {
+                assert!(actual.abs_diff(expected) <= 1, "{actual} != {expected}");
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("drawing.png");
+        export_png(&doc, &output, 8, 4).unwrap();
+        let pixels = image::open(output).unwrap().to_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        assert_eq!(pixels.get_pixel(3, 2).0, [255, 0, 0, 128]);
     }
 
     #[test]

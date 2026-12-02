@@ -1,6 +1,8 @@
 //! Document renderer: walks an `SvgDocument` tree and dispatches drawing
 //! commands to a `RenderBackend`.
 
+mod text_runs;
+
 use sivgo_dom::{
     Align, BlendMode as DomBlendMode, ChannelSelector as DomChannelSelector, Color,
     ColorMatrixType as DomColorMatrixType, CompositeOperator as DomCompositeOp, FilterInput,
@@ -38,7 +40,17 @@ use crate::types::{
 const MAX_RENDER_DEPTH: u32 = 48;
 
 thread_local! {
+    // Only text shaping touches this value. Geometry-only frames never load
+    // system fonts and subsequent frames on the rendering thread reuse them.
+    static RENDER_FONTS: std::cell::OnceCell<std::cell::RefCell<TextEngine>> = const { std::cell::OnceCell::new() };
     static RENDER_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn with_render_fonts<T>(shape: impl FnOnce(&mut TextEngine) -> T) -> T {
+    RENDER_FONTS.with(|slot| {
+        let fonts = slot.get_or_init(|| std::cell::RefCell::new(TextEngine::new()));
+        shape(&mut fonts.borrow_mut())
+    })
 }
 
 /// Increments the render depth for its lifetime and restores it on drop.
@@ -177,6 +189,44 @@ impl<'a> RenderContext<'a> {
 /// Font size assumed when nothing sets one, matching the CSS initial value.
 const DEFAULT_FONT_SIZE: f64 = 16.0;
 
+struct RenderDocument<'a> {
+    document: &'a SvgDocument,
+    ids: std::cell::OnceCell<std::collections::HashMap<&'a str, NodeId>>,
+}
+
+impl<'a> RenderDocument<'a> {
+    fn new(document: &'a SvgDocument) -> Self {
+        Self {
+            document,
+            ids: Default::default(),
+        }
+    }
+
+    fn find_by_xml_id(&self, xml_id: &str) -> Option<NodeId> {
+        self.ids
+            .get_or_init(|| {
+                let mut ids = std::collections::HashMap::new();
+                for (&id, node) in self.document.nodes() {
+                    if let Some(name) = node.xml_id.as_deref() {
+                        // Preserve the DOM lookup's first-match behavior for duplicate ids.
+                        ids.entry(name).or_insert(id);
+                    }
+                }
+                ids
+            })
+            .get(xml_id)
+            .copied()
+    }
+}
+
+impl std::ops::Deref for RenderDocument<'_> {
+    type Target = SvgDocument;
+
+    fn deref(&self) -> &Self::Target {
+        self.document
+    }
+}
+
 /// Stateless document renderer.
 ///
 /// Call [`DocumentRenderer::render`] to rasterize an entire `SvgDocument`
@@ -189,28 +239,47 @@ impl DocumentRenderer {
     /// The backend is first cleared to white, then each visible element
     /// is rendered in document order with cumulative transforms applied.
     pub fn render(doc: &SvgDocument, backend: &mut dyn RenderBackend) {
-        backend.clear(Color::WHITE);
+        let viewport = backend.size();
+        Self::render_to_surface(doc, backend, viewport, Color::WHITE);
+    }
 
-        let Some(root_id) = doc.root() else {
+    /// Render the logical SVG viewport to the entire device surface. The
+    /// destination can be a scaled preview or a raster export with alpha.
+    pub fn render_to_surface(
+        document: &SvgDocument,
+        backend: &mut dyn RenderBackend,
+        viewport: (u32, u32),
+        background: Color,
+    ) {
+        backend.clear(background);
+        let Some(root_id) = document.root() else {
             return;
         };
-
-        // Compute viewBox transform if the root is an <svg> with viewBox.
-        let viewbox_transform = Self::compute_viewbox_transform(doc, root_id, backend.size());
-
-        let mut text_engine = TextEngine::new();
-        let (backend_w, backend_h) = backend.size();
-        let overrides = sivgo_style::stylesheet_overrides(doc);
-        let root_ctx =
-            Self::root_context(doc, root_id, (backend_w, backend_h)).with_overrides(&overrides);
-        Self::render_node(
-            doc,
-            root_id,
-            &viewbox_transform,
-            &root_ctx,
-            backend,
-            &mut text_engine,
+        if viewport.0 == 0 || viewport.1 == 0 {
+            return;
+        }
+        let (width, height) = backend.size();
+        let device_transform = Transform2D::scale_xy(
+            f64::from(width) / f64::from(viewport.0),
+            f64::from(height) / f64::from(viewport.1),
         );
+        let transform =
+            Self::compute_viewbox_transform(document, root_id, viewport).then(&device_transform);
+        let overrides = sivgo_style::stylesheet_overrides(document);
+        let root_ctx = Self::root_context(document, root_id, viewport).with_overrides(&overrides);
+        let indexed = RenderDocument::new(document);
+        Self::render_node(&indexed, root_id, &transform, &root_ctx, backend);
+    }
+
+    /// Render to a surface while allowing only embedded images from this SVG.
+    pub fn render_to_surface_without_file_access(
+        document: &SvgDocument,
+        backend: &mut dyn RenderBackend,
+        viewport: (u32, u32),
+        background: Color,
+    ) {
+        let _guard = NoFileImagesGuard::enter();
+        Self::render_to_surface(document, backend, viewport, background);
     }
 
     /// Build the context for the root element.
@@ -294,12 +363,11 @@ impl DocumentRenderer {
     /// that inheritable paint and text properties reach descendants that do
     /// not set them.
     fn render_node(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         node_id: NodeId,
         parent_transform: &Transform2D,
         ctx: &RenderContext<'_>,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) {
         // Bail out before recursing any deeper. `_depth_guard` restores the
         // counter when this frame returns, on every path including panics.
@@ -433,14 +501,7 @@ impl DocumentRenderer {
         let has_mask = mask_ref.is_some();
         if let Some(mask_id_str) = mask_ref {
             if let Some(mask_node_id) = doc.find_by_xml_id(&mask_id_str) {
-                Self::apply_mask(
-                    doc,
-                    mask_node_id,
-                    &transform,
-                    &child_ctx,
-                    backend,
-                    text_engine,
-                );
+                Self::apply_mask(doc, mask_node_id, &transform, &child_ctx, backend);
             }
         }
 
@@ -522,14 +583,7 @@ impl DocumentRenderer {
             }
             SvgElement::Use(attrs) => {
                 if is_visible {
-                    Self::render_use_element(
-                        doc,
-                        attrs,
-                        &child_ctx,
-                        &transform,
-                        backend,
-                        text_engine,
-                    );
+                    Self::render_use_element(doc, attrs, &child_ctx, &transform, backend);
                 }
                 // Use element handles its own children; skip normal child traversal.
                 if has_clip {
@@ -681,21 +735,13 @@ impl DocumentRenderer {
                     &presentation,
                     &transform,
                     backend,
-                    text_engine,
                 );
             }
             SvgElement::FlowRoot(_) => {
                 // FlowRoot handles its own child traversal to avoid the
                 // flowRegion's rect being rendered by the generic child loop.
                 if is_visible {
-                    Self::render_flow_root(
-                        doc,
-                        node_id,
-                        &presentation,
-                        &transform,
-                        backend,
-                        text_engine,
-                    );
+                    Self::render_flow_root(doc, node_id, &presentation, &transform, backend);
                 }
                 // Cleanup and return (skip normal child traversal).
                 if has_clip {
@@ -781,14 +827,7 @@ impl DocumentRenderer {
                             // accepted as-is, so the first localised branch
                             // wins rather than none of them.
                             // Render this child and stop.
-                            Self::render_node(
-                                doc,
-                                child_id,
-                                &transform,
-                                &child_ctx,
-                                backend,
-                                text_engine,
-                            );
+                            Self::render_node(doc, child_id, &transform, &child_ctx, backend);
                             break;
                         }
                     }
@@ -863,7 +902,6 @@ impl DocumentRenderer {
                         &transform,
                         &child_ctx,
                         backend,
-                        text_engine,
                     );
                 }
             }
@@ -895,7 +933,7 @@ impl DocumentRenderer {
         if renders_children {
             let children: Vec<NodeId> = doc.children(node_id).to_vec();
             for child_id in children {
-                Self::render_node(doc, child_id, &transform, &child_ctx, backend, text_engine);
+                Self::render_node(doc, child_id, &transform, &child_ctx, backend);
             }
         }
 
@@ -952,7 +990,7 @@ impl DocumentRenderer {
     /// Supports nested clipping: if the `<clipPath>` element itself has a
     /// `clip-path` attribute, that outer clip is applied first (intersection).
     fn apply_clip_path(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         clip_node_id: NodeId,
         transform: &Transform2D,
         backend: &mut dyn RenderBackend,
@@ -1045,12 +1083,11 @@ impl DocumentRenderer {
     /// Apply a mask from a `<mask>` element by rendering its contents to a
     /// temporary pixmap and using luminance masking.
     fn apply_mask(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         mask_node_id: NodeId,
         transform: &Transform2D,
         ctx: &RenderContext<'_>,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) {
         let Some(_mask_node) = doc.get_node(mask_node_id) else {
             return;
@@ -1068,14 +1105,7 @@ impl DocumentRenderer {
         // Render each child of the mask element.
         let children: Vec<NodeId> = doc.children(mask_node_id).to_vec();
         for child_id in children {
-            Self::render_node(
-                doc,
-                child_id,
-                transform,
-                ctx,
-                &mut temp_backend,
-                text_engine,
-            );
+            Self::render_node(doc, child_id, transform, ctx, &mut temp_backend);
         }
 
         let mask_pixels = temp_backend.pixels();
@@ -1085,13 +1115,12 @@ impl DocumentRenderer {
     /// Render a `<use>` element by resolving its href and rendering the
     /// referenced element.
     fn render_use_element(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         attrs: &sivgo_dom::UseAttrs,
         // The referenced content inherits from the `<use>` element itself.
         ctx: &RenderContext<'_>,
         parent_transform: &Transform2D,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) {
         let href = match &attrs.href {
             Some(h) => h,
@@ -1143,14 +1172,14 @@ impl DocumentRenderer {
                 // Render the symbol's children.
                 let children: Vec<NodeId> = doc.children(ref_node_id).to_vec();
                 for child_id in children {
-                    Self::render_node(doc, child_id, &symbol_transform, ctx, backend, text_engine);
+                    Self::render_node(doc, child_id, &symbol_transform, ctx, backend);
                 }
             }
             _ => {
                 // For non-symbol referenced elements, render them directly
                 // (applying the use's presentation attributes is optional;
                 // for now we render the referenced element as-is).
-                Self::render_node(doc, ref_node_id, &use_transform, ctx, backend, text_engine);
+                Self::render_node(doc, ref_node_id, &use_transform, ctx, backend);
             }
         }
     }
@@ -1217,13 +1246,12 @@ impl DocumentRenderer {
 
     /// Render a `<text>` element with its children (tspan etc.), given the text node's id.
     fn render_text_with_spans(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         text_node_id: NodeId,
         attrs: &sivgo_dom::TextAttrs,
         pres: &sivgo_dom::PresentationAttrs,
         transform: &Transform2D,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) {
         let base_font_family = attrs
             .font_family
@@ -1313,37 +1341,41 @@ impl DocumentRenderer {
                     || !dy_list.is_empty();
 
                 let path = if has_positioned {
-                    sivgo_text::text_to_path_positioned(
-                        text_engine,
-                        text,
-                        x,
-                        y,
-                        font_family,
-                        font_size,
-                        font_weight,
-                        font_style,
-                        anchor,
-                        letter_spacing,
-                        word_spacing,
-                        x_list,
-                        y_list,
-                        dx_list,
-                        dy_list,
-                    )
+                    with_render_fonts(|text_engine| {
+                        sivgo_text::text_to_path_positioned(
+                            text_engine,
+                            text,
+                            x,
+                            y,
+                            font_family,
+                            font_size,
+                            font_weight,
+                            font_style,
+                            anchor,
+                            letter_spacing,
+                            word_spacing,
+                            x_list,
+                            y_list,
+                            dx_list,
+                            dy_list,
+                        )
+                    })
                 } else {
-                    sivgo_text::text_to_path(
-                        text_engine,
-                        text,
-                        x,
-                        y,
-                        font_family,
-                        font_size,
-                        font_weight,
-                        font_style,
-                        anchor,
-                        letter_spacing,
-                        word_spacing,
-                    )
+                    with_render_fonts(|text_engine| {
+                        sivgo_text::text_to_path(
+                            text_engine,
+                            text,
+                            x,
+                            y,
+                            font_family,
+                            font_size,
+                            font_weight,
+                            font_style,
+                            anchor,
+                            letter_spacing,
+                            word_spacing,
+                        )
+                    })
                 };
 
                 let path = match path {
@@ -1393,24 +1425,28 @@ impl DocumentRenderer {
                         }
                         if decoration.overline {
                             // At the ascent line (above baseline)
-                            let metrics = sivgo_text::get_font_metrics(
-                                text_engine,
-                                font_family,
-                                font_size,
-                                font_weight,
-                                font_style,
-                            );
+                            let metrics = with_render_fonts(|text_engine| {
+                                sivgo_text::get_font_metrics(
+                                    text_engine,
+                                    font_family,
+                                    font_size,
+                                    font_weight,
+                                    font_style,
+                                )
+                            });
                             draw_deco_line(y - metrics.ascent);
                         }
                         if decoration.line_through {
                             // At approximately x-height / 2 above baseline
-                            let metrics = sivgo_text::get_font_metrics(
-                                text_engine,
-                                font_family,
-                                font_size,
-                                font_weight,
-                                font_style,
-                            );
+                            let metrics = with_render_fonts(|text_engine| {
+                                sivgo_text::get_font_metrics(
+                                    text_engine,
+                                    font_family,
+                                    font_size,
+                                    font_weight,
+                                    font_style,
+                                )
+                            });
                             draw_deco_line(y - metrics.x_height * 0.5);
                         }
                     }
@@ -1423,92 +1459,109 @@ impl DocumentRenderer {
             let text_dx_list: Vec<f64> = attrs.dx.iter().map(|l| l.to_px()).collect();
             let text_dy_list: Vec<f64> = attrs.dy.iter().map(|l| l.to_px()).collect();
 
-            // Render the text element's own content (before any tspan children).
-            if !attrs.text_content.is_empty() {
-                render_run(
-                    &attrs.text_content,
-                    cursor_x,
-                    cursor_y,
-                    base_font_family,
-                    base_font_size,
-                    base_font_weight,
-                    base_font_style,
-                    base_anchor,
-                    &fill_paint,
-                    &stroke,
-                    fill_rule,
-                    base_letter_spacing,
-                    base_word_spacing,
-                    base_decoration,
-                    &text_x_list,
-                    &text_y_list,
-                    &text_dx_list,
-                    &text_dy_list,
-                    &mut cursor_x,
-                );
-            }
-
-            // Process tspan children.
-            let children: Vec<NodeId> = doc.children(text_node_id).to_vec();
-            for child_id in children {
+            for run in text_runs::ordered(doc, text_node_id, pres) {
+                let child_id = run.owner;
+                let first = run.first;
+                let text = run.text.as_ref();
+                let style = run.style;
+                if child_id == text_node_id {
+                    render_run(
+                        text,
+                        cursor_x,
+                        cursor_y,
+                        base_font_family,
+                        base_font_size,
+                        base_font_weight,
+                        base_font_style,
+                        base_anchor,
+                        &fill_paint,
+                        &stroke,
+                        fill_rule,
+                        base_letter_spacing,
+                        base_word_spacing,
+                        base_decoration,
+                        if first { &text_x_list } else { &[] },
+                        if first { &text_y_list } else { &[] },
+                        if first { &text_dx_list } else { &[] },
+                        if first { &text_dy_list } else { &[] },
+                        &mut cursor_x,
+                    );
+                    continue;
+                }
                 let Some(child) = doc.get_node(child_id) else {
                     continue;
                 };
-
                 if let SvgElement::TSpan(tspan_attrs) = &child.element {
                     // Convert tspan positioning arrays to f64 for positioned layout.
-                    let tspan_x_list: Vec<f64> = tspan_attrs.x.iter().map(|l| l.to_px()).collect();
-                    let tspan_y_list: Vec<f64> = tspan_attrs.y.iter().map(|l| l.to_px()).collect();
-                    let tspan_dx_list: Vec<f64> =
-                        tspan_attrs.dx.iter().map(|l| l.to_px()).collect();
-                    let tspan_dy_list: Vec<f64> =
-                        tspan_attrs.dy.iter().map(|l| l.to_px()).collect();
+                    let tspan_x_list: Vec<f64> = tspan_attrs
+                        .x
+                        .iter()
+                        .filter(|_| first)
+                        .map(|l| l.to_px())
+                        .collect();
+                    let tspan_y_list: Vec<f64> = tspan_attrs
+                        .y
+                        .iter()
+                        .filter(|_| first)
+                        .map(|l| l.to_px())
+                        .collect();
+                    let tspan_dx_list: Vec<f64> = tspan_attrs
+                        .dx
+                        .iter()
+                        .filter(|_| first)
+                        .map(|l| l.to_px())
+                        .collect();
+                    let tspan_dy_list: Vec<f64> = tspan_attrs
+                        .dy
+                        .iter()
+                        .filter(|_| first)
+                        .map(|l| l.to_px())
+                        .collect();
 
                     // Apply tspan positioning: absolute x/y override cursor.
-                    if let Some(x_val) = tspan_attrs.x.first() {
-                        cursor_x = x_val.to_px();
+                    if let Some(x_val) = tspan_x_list.first() {
+                        cursor_x = *x_val;
                     }
-                    if let Some(y_val) = tspan_attrs.y.first() {
-                        cursor_y = y_val.to_px();
+                    if let Some(y_val) = tspan_y_list.first() {
+                        cursor_y = *y_val;
                     }
                     // For single-value dx/dy, apply to cursor (legacy behavior).
                     // Multi-value arrays are handled by the positioned layout engine.
                     if tspan_dx_list.len() <= 1 {
-                        cursor_x += tspan_attrs.dx.first().map(|l| l.to_px()).unwrap_or(0.0);
+                        cursor_x += tspan_dx_list.first().copied().unwrap_or(0.0);
                     }
                     if tspan_dy_list.len() <= 1 {
-                        cursor_y += tspan_attrs.dy.first().map(|l| l.to_px()).unwrap_or(0.0);
+                        cursor_y += tspan_dy_list.first().copied().unwrap_or(0.0);
                     }
 
                     // Resolve tspan font properties (inherit from parent text element).
                     let font_family = tspan_attrs
                         .font_family
                         .as_deref()
-                        .or(child.presentation.font_family.as_deref())
+                        .or(style.font_family.as_deref())
                         .unwrap_or(base_font_family);
                     let font_size = tspan_attrs
                         .font_size
-                        .or(child.presentation.font_size)
+                        .or(style.font_size)
                         .map(|l| l.resolve_px(base_font_size, base_font_size))
                         .unwrap_or(base_font_size);
                     let font_weight = match tspan_attrs
                         .font_weight
-                        .or(child.presentation.font_weight)
+                        .or(style.font_weight)
                         .unwrap_or(DomFontWeight::Normal)
                     {
-                        DomFontWeight::Normal => base_font_weight,
+                        DomFontWeight::Normal => 400,
                         DomFontWeight::Bold => 700,
                         DomFontWeight::Number(n) => n as u16,
                     };
-                    let font_style = match tspan_attrs.font_style.or(child.presentation.font_style)
-                    {
+                    let font_style = match tspan_attrs.font_style.or(style.font_style) {
                         Some(DomFontStyle::Italic) | Some(DomFontStyle::Oblique) => {
                             FontStyleKind::Italic
                         }
                         Some(DomFontStyle::Normal) => FontStyleKind::Normal,
                         None => base_font_style,
                     };
-                    let anchor = match tspan_attrs.text_anchor.or(child.presentation.text_anchor) {
+                    let anchor = match tspan_attrs.text_anchor.or(style.text_anchor) {
                         Some(DomTextAnchor::Start) => TextEngineAnchor::Start,
                         Some(DomTextAnchor::Middle) => TextEngineAnchor::Middle,
                         Some(DomTextAnchor::End) => TextEngineAnchor::End,
@@ -1516,34 +1569,27 @@ impl DocumentRenderer {
                     };
 
                     // Use tspan's own fill/stroke if set, else inherit from parent.
-                    let tspan_fill =
-                        resolve_fill_paint(doc, &child.presentation).or_else(|| fill_paint.clone());
-                    let tspan_stroke =
-                        resolve_stroke(doc, &child.presentation).or_else(|| stroke.clone());
-                    let tspan_fill_rule = if child.presentation.fill_rule.is_some() {
-                        resolve_fill_rule(&child.presentation)
+                    let tspan_fill = resolve_fill_paint(doc, &style);
+                    let tspan_stroke = resolve_stroke(doc, &style);
+                    let tspan_fill_rule = if style.fill_rule.is_some() {
+                        resolve_fill_rule(&style)
                     } else {
                         fill_rule
                     };
 
                     // Inherit or override letter/word spacing from tspan.
-                    let tspan_letter_spacing = child
-                        .presentation
+                    let tspan_letter_spacing = style
                         .letter_spacing
                         .map(|l| l.to_px())
                         .unwrap_or(base_letter_spacing);
-                    let tspan_word_spacing = child
-                        .presentation
+                    let tspan_word_spacing = style
                         .word_spacing
                         .map(|l| l.to_px())
                         .unwrap_or(base_word_spacing);
-                    let tspan_decoration = child
-                        .presentation
-                        .text_decoration
-                        .unwrap_or(base_decoration);
+                    let tspan_decoration = style.text_decoration.unwrap_or(base_decoration);
 
                     render_run(
-                        &tspan_attrs.text_content,
+                        text,
                         cursor_x,
                         cursor_y,
                         font_family,
@@ -1567,7 +1613,7 @@ impl DocumentRenderer {
             }
         }
 
-        // Process <textPath> children (needs mutable backend + text_engine).
+        // Process <textPath> children after releasing the text-run closure.
         let children2: Vec<NodeId> = doc.children(text_node_id).to_vec();
         for child_id in children2 {
             let Some(child) = doc.get_node(child_id) else {
@@ -1588,7 +1634,6 @@ impl DocumentRenderer {
                     fill_rule,
                     transform,
                     backend,
-                    text_engine,
                 );
             }
         }
@@ -1605,12 +1650,11 @@ impl DocumentRenderer {
     /// child is a paragraph, and `<flowSpan>` children are inline styled spans.
     /// Text is word-wrapped to fit within the flow region bounds.
     fn render_flow_root(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         flow_root_id: NodeId,
         pres: &sivgo_dom::PresentationAttrs,
         transform: &Transform2D,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) {
         // 1. Find the flow region rectangle.
         let region_rect = Self::find_flow_region_rect(doc, flow_root_id);
@@ -1682,7 +1726,6 @@ impl DocumentRenderer {
                         fill_rule,
                         transform,
                         backend,
-                        text_engine,
                     );
 
                     // If we've exceeded the region, stop rendering.
@@ -1701,7 +1744,7 @@ impl DocumentRenderer {
     ///
     /// The flow region typically contains a `<rect>` child whose geometry
     /// defines the text area. Returns `None` if no valid region is found.
-    fn find_flow_region_rect(doc: &SvgDocument, flow_root_id: NodeId) -> Option<Rect> {
+    fn find_flow_region_rect(doc: &RenderDocument<'_>, flow_root_id: NodeId) -> Option<Rect> {
         let children: Vec<NodeId> = doc.children(flow_root_id).to_vec();
         for child_id in children {
             let Some(child) = doc.get_node(child_id) else {
@@ -1757,7 +1800,7 @@ impl DocumentRenderer {
     /// into a list of styled text runs.
     #[allow(clippy::too_many_arguments)]
     fn collect_flow_para_runs(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         para_id: NodeId,
         para_pres: &sivgo_dom::PresentationAttrs,
         root_pres: &sivgo_dom::PresentationAttrs,
@@ -1913,7 +1956,6 @@ impl DocumentRenderer {
         _default_fill_rule: FillRule,
         transform: &Transform2D,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) -> f64 {
         if runs.is_empty() {
             return start_y;
@@ -1937,13 +1979,15 @@ impl DocumentRenderer {
 
         // Use the first run's font metrics for line height calculation.
         let primary_run = &runs[0];
-        let metrics = sivgo_text::get_font_metrics(
-            text_engine,
-            &primary_run.font_family,
-            primary_run.font_size,
-            primary_run.font_weight,
-            primary_run.font_style,
-        );
+        let metrics = with_render_fonts(|text_engine| {
+            sivgo_text::get_font_metrics(
+                text_engine,
+                &primary_run.font_family,
+                primary_run.font_size,
+                primary_run.font_weight,
+                primary_run.font_style,
+            )
+        });
         let line_height = metrics.line_height;
         let region_width = region.width();
 
@@ -1959,16 +2003,18 @@ impl DocumentRenderer {
             } else {
                 // Try adding the word with a space.
                 let candidate = format!("{} {}", current_line, word);
-                let candidate_width = sivgo_text::measure_text_width(
-                    text_engine,
-                    &candidate,
-                    &primary_run.font_family,
-                    primary_run.font_size,
-                    primary_run.font_weight,
-                    primary_run.font_style,
-                    primary_run.letter_spacing,
-                    primary_run.word_spacing,
-                );
+                let candidate_width = with_render_fonts(|text_engine| {
+                    sivgo_text::measure_text_width(
+                        text_engine,
+                        &candidate,
+                        &primary_run.font_family,
+                        primary_run.font_size,
+                        primary_run.font_weight,
+                        primary_run.font_style,
+                        primary_run.letter_spacing,
+                        primary_run.word_spacing,
+                    )
+                });
 
                 if candidate_width <= region_width {
                     current_line = candidate;
@@ -2008,19 +2054,21 @@ impl DocumentRenderer {
                 let fill = run.fill_paint.as_ref().or(default_fill.as_ref());
                 let stroke = run.stroke.as_ref().or(default_stroke.as_ref());
 
-                if let Some(path) = sivgo_text::text_to_path(
-                    text_engine,
-                    line,
-                    x,
-                    cursor_y,
-                    &run.font_family,
-                    run.font_size,
-                    run.font_weight,
-                    run.font_style,
-                    anchor,
-                    run.letter_spacing,
-                    run.word_spacing,
-                ) {
+                if let Some(path) = with_render_fonts(|text_engine| {
+                    sivgo_text::text_to_path(
+                        text_engine,
+                        line,
+                        x,
+                        cursor_y,
+                        &run.font_family,
+                        run.font_size,
+                        run.font_weight,
+                        run.font_style,
+                        anchor,
+                        run.letter_spacing,
+                        run.word_spacing,
+                    )
+                }) {
                     if let Some(paint) = fill {
                         backend.fill_path(&path, paint, run.fill_rule, transform);
                     }
@@ -2042,19 +2090,21 @@ impl DocumentRenderer {
                 let fill = dominant_run.fill_paint.as_ref().or(default_fill.as_ref());
                 let stroke = dominant_run.stroke.as_ref().or(default_stroke.as_ref());
 
-                if let Some(path) = sivgo_text::text_to_path(
-                    text_engine,
-                    line,
-                    x,
-                    cursor_y,
-                    &dominant_run.font_family,
-                    dominant_run.font_size,
-                    dominant_run.font_weight,
-                    dominant_run.font_style,
-                    anchor,
-                    dominant_run.letter_spacing,
-                    dominant_run.word_spacing,
-                ) {
+                if let Some(path) = with_render_fonts(|text_engine| {
+                    sivgo_text::text_to_path(
+                        text_engine,
+                        line,
+                        x,
+                        cursor_y,
+                        &dominant_run.font_family,
+                        dominant_run.font_size,
+                        dominant_run.font_weight,
+                        dominant_run.font_style,
+                        anchor,
+                        dominant_run.letter_spacing,
+                        dominant_run.word_spacing,
+                    )
+                }) {
                     if let Some(paint) = fill {
                         backend.fill_path(&path, paint, dominant_run.fill_rule, transform);
                     }
@@ -2073,7 +2123,7 @@ impl DocumentRenderer {
     /// Render text along a referenced path (`<textPath>`).
     #[allow(clippy::too_many_arguments)]
     fn render_text_on_path(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         tp_attrs: &sivgo_dom::TextPathAttrs,
         tp_pres: &sivgo_dom::PresentationAttrs,
         _parent_pres: &sivgo_dom::PresentationAttrs,
@@ -2086,7 +2136,6 @@ impl DocumentRenderer {
         fill_rule: FillRule,
         transform: &Transform2D,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) {
         let text = &tp_attrs.text_content;
         if text.is_empty() {
@@ -2137,19 +2186,21 @@ impl DocumentRenderer {
             let ch_str = ch.to_string();
 
             // Get the glyph outline at origin.
-            let glyph_path = match sivgo_text::text_to_path(
-                text_engine,
-                &ch_str,
-                0.0,
-                0.0,
-                font_family,
-                font_size,
-                base_font_weight,
-                base_font_style,
-                TextEngineAnchor::Start,
-                0.0,
-                0.0,
-            ) {
+            let glyph_path = match with_render_fonts(|text_engine| {
+                sivgo_text::text_to_path(
+                    text_engine,
+                    &ch_str,
+                    0.0,
+                    0.0,
+                    font_family,
+                    font_size,
+                    base_font_weight,
+                    base_font_style,
+                    TextEngineAnchor::Start,
+                    0.0,
+                    0.0,
+                )
+            }) {
                 Some(p) => p,
                 None => continue,
             };
@@ -2213,14 +2264,13 @@ impl DocumentRenderer {
     /// Render markers (start, mid, end) for a shape element's path.
     #[allow(clippy::too_many_arguments)]
     fn render_markers(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         path: &BezPath,
         pres: &sivgo_dom::PresentationAttrs,
         stroke_width: f64,
         transform: &Transform2D,
         ctx: &RenderContext<'_>,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) {
         // Marker content inherits from the element the marker is attached to.
         let marker_ctx = ctx.with_inherited(pres.clone());
@@ -2272,7 +2322,6 @@ impl DocumentRenderer {
                 transform,
                 &marker_ctx,
                 backend,
-                text_engine,
             );
         }
     }
@@ -2280,7 +2329,7 @@ impl DocumentRenderer {
     /// Render a single marker instance at the given vertex position.
     #[allow(clippy::too_many_arguments)]
     fn render_single_marker(
-        doc: &SvgDocument,
+        doc: &RenderDocument<'_>,
         marker_node_id: NodeId,
         vertex: &MarkerVertex,
         stroke_width: f64,
@@ -2288,7 +2337,6 @@ impl DocumentRenderer {
         parent_transform: &Transform2D,
         ctx: &RenderContext<'_>,
         backend: &mut dyn RenderBackend,
-        text_engine: &mut TextEngine,
     ) {
         let Some(marker_node) = doc.get_node(marker_node_id) else {
             return;
@@ -2371,7 +2419,7 @@ impl DocumentRenderer {
         // Render marker's children.
         let children: Vec<NodeId> = doc.children(marker_node_id).to_vec();
         for child_id in children {
-            Self::render_node(doc, child_id, &marker_transform, ctx, backend, text_engine);
+            Self::render_node(doc, child_id, &marker_transform, ctx, backend);
         }
     }
 }
@@ -2608,7 +2656,7 @@ fn find_dominant_run<'a>(
 ///
 /// SVG default fill is black if not specified.
 fn resolve_fill_paint(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     pres: &sivgo_dom::PresentationAttrs,
 ) -> Option<RenderPaint> {
     let paint = match &pres.fill {
@@ -2634,7 +2682,7 @@ fn resolve_fill_paint(
 ///
 /// Returns `None` if stroke is `none` or not specified.
 fn resolve_stroke(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     pres: &sivgo_dom::PresentationAttrs,
 ) -> Option<(RenderPaint, StrokeStyle)> {
     let paint = match &pres.stroke {
@@ -2728,7 +2776,7 @@ fn points_to_bezpath(points: &[(f64, f64)], close: bool) -> BezPath {
 /// Resolve a `url(#id)` paint reference to a `RenderPaint`.
 ///
 /// Supports `<linearGradient>` and `<radialGradient>` elements.
-fn resolve_paint_server(doc: &SvgDocument, url: &str) -> Option<RenderPaint> {
+fn resolve_paint_server(doc: &RenderDocument<'_>, url: &str) -> Option<RenderPaint> {
     // Extract the id from the URL (strip leading '#').
     let ref_id = url.strip_prefix('#').unwrap_or(url);
     let node_id = doc.find_by_xml_id(ref_id)?;
@@ -2743,9 +2791,20 @@ fn resolve_paint_server(doc: &SvgDocument, url: &str) -> Option<RenderPaint> {
     }
 }
 
+/// The backend maps object-bounding-box coordinates through the shape's
+/// bounds. A percentage in that space is a fraction of the unit square.
+fn gradient_coordinate(length: sivgo_dom::SvgLength, units: DomGradientUnits) -> f64 {
+    if units == DomGradientUnits::ObjectBoundingBox && length.unit == sivgo_dom::LengthUnit::Percent
+    {
+        length.value / 100.0
+    } else {
+        length.to_px()
+    }
+}
+
 /// Resolve a `<linearGradient>` element into a `RenderPaint`.
 fn resolve_linear_gradient(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     node_id: NodeId,
     attrs: &sivgo_dom::LinearGradientAttrs,
 ) -> Option<RenderPaint> {
@@ -2756,10 +2815,22 @@ fn resolve_linear_gradient(
     // SVG defaults for linear gradient coordinates.
     let (default_x1, default_y1, default_x2, default_y2) = (0.0, 0.0, 1.0, 0.0);
 
-    let x1 = attrs.x1.map(|l| l.to_px()).unwrap_or(default_x1);
-    let y1 = attrs.y1.map(|l| l.to_px()).unwrap_or(default_y1);
-    let x2 = attrs.x2.map(|l| l.to_px()).unwrap_or(default_x2);
-    let y2 = attrs.y2.map(|l| l.to_px()).unwrap_or(default_y2);
+    let x1 = attrs
+        .x1
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(default_x1);
+    let y1 = attrs
+        .y1
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(default_y1);
+    let x2 = attrs
+        .x2
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(default_x2);
+    let y2 = attrs
+        .y2
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(default_y2);
 
     let spread = convert_dom_spread_method(attrs.spread_method.unwrap_or(DomSpreadMethod::Pad));
     let transform = attrs
@@ -2792,7 +2863,7 @@ fn resolve_linear_gradient(
 
 /// Resolve a `<radialGradient>` element into a `RenderPaint`.
 fn resolve_radial_gradient(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     node_id: NodeId,
     attrs: &sivgo_dom::RadialGradientAttrs,
 ) -> Option<RenderPaint> {
@@ -2806,11 +2877,26 @@ fn resolve_radial_gradient(
         (0.0, 0.0, 0.0)
     };
 
-    let cx = attrs.cx.map(|l| l.to_px()).unwrap_or(default_cx);
-    let cy = attrs.cy.map(|l| l.to_px()).unwrap_or(default_cy);
-    let r = attrs.r.map(|l| l.to_px()).unwrap_or(default_r);
-    let fx = attrs.fx.map(|l| l.to_px()).unwrap_or(cx);
-    let fy = attrs.fy.map(|l| l.to_px()).unwrap_or(cy);
+    let cx = attrs
+        .cx
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(default_cx);
+    let cy = attrs
+        .cy
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(default_cy);
+    let r = attrs
+        .r
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(default_r);
+    let fx = attrs
+        .fx
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(cx);
+    let fy = attrs
+        .fy
+        .map(|l| gradient_coordinate(l, units))
+        .unwrap_or(cy);
 
     let spread = convert_dom_spread_method(attrs.spread_method.unwrap_or(DomSpreadMethod::Pad));
     let transform = attrs
@@ -2846,7 +2932,7 @@ fn resolve_radial_gradient(
 /// Renders the pattern's content into a small offscreen pixmap (the tile),
 /// then packages it as a `RenderPaint::Pattern` for tiled rendering.
 fn resolve_pattern(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     pattern_node_id: NodeId,
     attrs: &sivgo_dom::PatternAttrs,
 ) -> Option<RenderPaint> {
@@ -2933,7 +3019,6 @@ fn resolve_pattern(
     // in the referencing element's inheritance chain, so it starts fresh, and
     // percentages inside a tile resolve against the tile.
     let pattern_ctx = RenderContext::root(tile_w, tile_h);
-    let mut text_engine = sivgo_text::TextEngine::new();
     let children: Vec<NodeId> = doc.children(content_node_id).to_vec();
     for child_id in children {
         DocumentRenderer::render_node(
@@ -2942,7 +3027,6 @@ fn resolve_pattern(
             &content_transform,
             &pattern_ctx,
             &mut tile_backend,
-            &mut text_engine,
         );
     }
 
@@ -2984,7 +3068,7 @@ fn resolve_pattern(
 ///
 /// Each attribute is taken from the first pattern in the chain that defines it.
 fn resolve_pattern_attrs(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     _node_id: NodeId,
     attrs: &sivgo_dom::PatternAttrs,
     max_depth: u32,
@@ -3050,7 +3134,7 @@ fn resolve_pattern_attrs(
 /// If the given pattern node has no children and has an href, follow the
 /// reference chain up to `max_depth` to find a pattern with children.
 fn resolve_pattern_content_node(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     pattern_node_id: NodeId,
     href: Option<&str>,
     max_depth: u32,
@@ -3097,7 +3181,7 @@ fn resolve_pattern_content_node(
 /// If the gradient has no child `<stop>` elements and an `href` is provided,
 /// follow the reference chain (up to a depth limit).
 fn collect_gradient_stops(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     gradient_node_id: NodeId,
     href: Option<&str>,
 ) -> Vec<GradientStop> {
@@ -3162,7 +3246,7 @@ fn collect_gradient_stops(
 /// Walks the meshGradient -> meshrow -> meshpatch -> stop hierarchy,
 /// builds Coons patches, rasterizes them, and returns a `RenderPaint::MeshGradient`.
 fn resolve_mesh_gradient(
-    doc: &SvgDocument,
+    doc: &RenderDocument<'_>,
     mesh_node_id: NodeId,
     attrs: &sivgo_dom::MeshGradientAttrs,
 ) -> Option<RenderPaint> {
@@ -3295,7 +3379,7 @@ fn extract_url_id(s: &str) -> Option<String> {
 
 /// Compute a `Transform2D` that maps a viewBox to a viewport of the given
 /// dimensions, respecting the `preserveAspectRatio` setting.
-fn compute_viewbox_to_viewport_transform(
+pub fn compute_viewbox_to_viewport_transform(
     vb: &ViewBox,
     vp_width: f64,
     vp_height: f64,
@@ -3769,7 +3853,7 @@ fn compute_image_placement(
 pub fn render_document_to_pixmap(doc: &SvgDocument, width: u32, height: u32) -> Vec<u8> {
     let mut backend = TinySkiaBackend::new(width, height);
     DocumentRenderer::render(doc, &mut backend);
-    backend.pixels().to_vec()
+    backend.into_pixels()
 }
 
 /// As [`render_document_to_pixmap`], but `<image>` elements may only use
@@ -4532,7 +4616,96 @@ mod tests {
     use super::*;
     use sivgo_dom::*;
 
-    /// Helper: build a minimal document with a single colored rect.
+    /// Run with `cargo test -p sivgo-render frame_id_lookup_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "opt-in comparison of linear and indexed resource resolution"]
+    fn frame_id_lookup_cost() {
+        use std::{hint::black_box, time::Instant};
+        let mut doc = SvgDocument::new();
+        for i in 0..10_000 {
+            let id = doc.add_node(SvgElement::Rect(Default::default()));
+            doc.get_node_mut(id).unwrap().xml_id = Some(format!("resource-{i}"));
+        }
+        // Deterministic queries across the full ID range, with every fifth
+        // query missing. Both modes consume the same queries and produce the
+        // same hits. The first indexed lookup includes building the index.
+        let queries: Vec<_> = (0..5_000)
+            .map(|i| {
+                let n = if i % 5 == 0 {
+                    10_000 + i
+                } else {
+                    i * 7919 % 10_000
+                };
+                format!("resource-{n}")
+            })
+            .collect();
+        let start = Instant::now();
+        let linear: Vec<_> = queries
+            .iter()
+            .map(|q| black_box(doc.find_by_xml_id(q)))
+            .collect();
+        let linear_time = start.elapsed();
+        let frame = RenderDocument::new(&doc);
+        let start = Instant::now();
+        let indexed: Vec<_> = queries
+            .iter()
+            .map(|q| black_box(frame.find_by_xml_id(q)))
+            .collect();
+        let cold_time = start.elapsed();
+        let start = Instant::now();
+        let warm: Vec<_> = queries
+            .iter()
+            .map(|q| black_box(frame.find_by_xml_id(q)))
+            .collect();
+        let warm_time = start.elapsed();
+        assert_eq!(linear.iter().flatten().count(), 4_000);
+        assert_eq!(linear, indexed);
+        assert_eq!(linear, warm);
+        println!("resources=10000, queries=5000, hits=4000, linear_us={}, index_build_and_lookup_us={}, warm_index_us={}", linear_time.as_micros(), cold_time.as_micros(), warm_time.as_micros());
+    }
+
+    #[test]
+    fn references_share_a_frame_index_and_follow_document_edits() {
+        let mut doc = sivgo_dom::parse_svg(
+            r##"<svg width="8" height="4"><defs><rect id="a" width="4" height="4" fill="red"/></defs><use href="#a"/><use x="4" href="#a"/></svg>"##,
+        ).unwrap();
+        {
+            let frame = RenderDocument::new(&doc);
+            assert!(frame.ids.get().is_none());
+            let expected = doc.find_by_xml_id("a");
+            assert_eq!(frame.find_by_xml_id("a"), expected);
+            assert!(frame.ids.get().is_some());
+            assert_eq!(frame.find_by_xml_id("missing"), None);
+            assert_eq!(frame.find_by_xml_id("a"), expected);
+        }
+        let pixels = render_document_to_pixmap(&doc, 8, 4);
+        assert_eq!(&pixels[24..28], &[255, 0, 0, 255]);
+        let shape = doc.find_by_xml_id("a").unwrap();
+        doc.get_node_mut(shape).unwrap().xml_id = Some("b".into());
+        let pixels = render_document_to_pixmap(&doc, 8, 4);
+        assert_eq!(&pixels[24..28], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn geometry_skips_font_loading_and_text_frames_reuse_the_font_system() {
+        // Each renderer thread has an independent font cache.
+        std::thread::spawn(|| {
+            let geom = doc_with_red_rect();
+            render_document_to_pixmap(&geom, 20, 20);
+            RENDER_FONTS.with(|slot| assert!(slot.get().is_none()));
+            let doc =
+                sivgo_dom::parse_svg(r#"<svg width="20" height="20"><text y="10">A</text></svg>"#)
+                    .unwrap();
+            render_document_to_pixmap(&doc, 20, 20);
+            let first = RENDER_FONTS.with(|slot| slot.get().unwrap().as_ptr());
+            render_document_to_pixmap(&doc, 20, 20);
+            RENDER_FONTS.with(|slot| assert_eq!(first, slot.get().unwrap().as_ptr()));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Build a minimal document with a single colored rect.
     fn doc_with_red_rect() -> SvgDocument {
         let mut doc = SvgDocument::new();
 
@@ -7085,7 +7258,7 @@ mod tests {
     #[test]
     fn mesh_gradient_paint_server_resolves() {
         let doc = doc_with_mesh_gradient();
-        let paint = resolve_paint_server(&doc, "#meshGrad");
+        let paint = resolve_paint_server(&RenderDocument::new(&doc), "#meshGrad");
         assert!(
             paint.is_some(),
             "mesh gradient should resolve to a RenderPaint"
@@ -7114,7 +7287,7 @@ mod tests {
         }
         doc.append_child(defs_id, mesh_id);
 
-        let paint = resolve_paint_server(&doc, "#emptyMesh");
+        let paint = resolve_paint_server(&RenderDocument::new(&doc), "#emptyMesh");
         assert!(
             paint.is_none(),
             "empty mesh gradient should resolve to None"
@@ -7169,7 +7342,7 @@ mod tests {
         }
 
         // Should resolve successfully
-        let paint = resolve_paint_server(&doc, "#cubicMesh");
+        let paint = resolve_paint_server(&RenderDocument::new(&doc), "#cubicMesh");
         assert!(paint.is_some(), "cubic mesh gradient should resolve");
 
         // Render it

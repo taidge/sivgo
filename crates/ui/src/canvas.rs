@@ -5,43 +5,32 @@
 use base64::Engine;
 use sivgo_core::{DisplayMode, EditorEngine};
 use sivgo_dom::{Color, LengthUnit, Paint, SvgDocument, SvgElement, SvgLength};
-use sivgo_render::{DocumentRenderer, RenderBackend, TinySkiaBackend};
+use sivgo_render::{DocumentRenderer, TinySkiaBackend};
 
 /// Render the document to a base64-encoded PNG data URI suitable for use
 /// as an `<img src="...">` attribute.
 pub fn render_to_data_uri(engine: &EditorEngine, width: u32, height: u32) -> String {
     let mut backend = TinySkiaBackend::new(width, height);
-    backend.clear(sivgo_dom::Color::WHITE);
-
+    let (w, h) = engine.document_size();
+    let viewport = (w.round().max(1.0) as u32, h.round().max(1.0) as u32);
     match engine.viewport.display_mode {
-        DisplayMode::Normal => DocumentRenderer::render(&engine.document, &mut backend),
+        DisplayMode::Normal => {
+            DocumentRenderer::render_to_surface(
+                &engine.document,
+                &mut backend,
+                viewport,
+                Color::WHITE,
+            );
+        }
         mode => {
             let mut document = engine.document.clone();
             apply_display_mode(&mut document, mode);
-            DocumentRenderer::render(&document, &mut backend);
+            DocumentRenderer::render_to_surface(&document, &mut backend, viewport, Color::WHITE);
         }
     }
 
-    // Get premultiplied RGBA pixels from the backend.
-    let pixels = backend.pixels();
-
-    // Convert premultiplied alpha to straight alpha for PNG encoding.
-    let straight: Vec<u8> = pixels
-        .chunks(4)
-        .flat_map(|p| {
-            let a = p[3] as u16;
-            if a == 0 {
-                [0u8, 0, 0, 0]
-            } else if a < 255 {
-                let r = ((p[0] as u16 * 255 + a / 2) / a).min(255) as u8;
-                let g = ((p[1] as u16 * 255 + a / 2) / a).min(255) as u8;
-                let b = ((p[2] as u16 * 255 + a / 2) / a).min(255) as u8;
-                [r, g, b, p[3]]
-            } else {
-                [p[0], p[1], p[2], p[3]]
-            }
-        })
-        .collect();
+    let mut straight = backend.into_pixels();
+    sivgo_render::unpremultiply_rgba(&mut straight);
 
     // Encode as PNG.
     let mut png_data = Vec::new();
@@ -163,6 +152,26 @@ mod tests {
         }));
         document.append_child(root, rect);
         (document, rect)
+    }
+
+    #[test]
+    fn scaled_large_canvas_preserves_distant_shapes_and_paper_color() {
+        let mut engine = EditorEngine::new(8000.0, 100.0);
+        engine.load_document(sivgo_dom::parse_svg(
+            r#"<svg width="8000" height="100" viewBox="0 0 8000 100"><rect x="7000" width="500" height="100" fill="red"/></svg>"#,
+        ).unwrap());
+        let uri = render_to_data_uri(&engine, 4000, 50);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(uri.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(&pixels[..4], &[255, 255, 255, 255]);
+        let marked = (25 * 4000 + 3600) * 4;
+        assert_eq!(&pixels[marked..marked + 4], &[255, 0, 0, 255]);
     }
 
     #[test]

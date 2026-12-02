@@ -58,6 +58,9 @@ pub struct SvgNode {
     pub system_language: Option<Vec<String>>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// UTF-8 offsets into the element's direct text at each child element.
+    /// Empty for ordinary nodes and editor-created text preceding all children.
+    pub text_offsets: Vec<usize>,
     /// Whether this node is locked (cannot be selected or moved interactively).
     pub locked: bool,
     /// Whether this node is hidden (not rendered in the editor canvas).
@@ -78,9 +81,26 @@ impl SvgNode {
             system_language: None,
             parent: None,
             children: Vec::new(),
+            text_offsets: Vec::new(),
             locked: false,
             hidden: false,
         }
+    }
+
+    /// Direct text before child `slot`, or after the last child. Clamp offsets
+    /// when a caller has replaced the editable text or removed a child.
+    pub fn text_at<'a>(&self, text: &'a str, slot: usize) -> &'a str {
+        let offset = |i: usize| {
+            let end = self.text_offsets.get(i).copied().unwrap_or(text.len());
+            text.floor_char_boundary(end.min(text.len()))
+        };
+        let start = slot.checked_sub(1).map_or(0, offset);
+        let end = if slot == self.children.len() {
+            text.len()
+        } else {
+            offset(slot)
+        };
+        &text[start..end]
     }
 }
 

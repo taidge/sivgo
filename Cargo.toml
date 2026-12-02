@@ -32,7 +32,6 @@ sivgo-style = { path = "crates/style" }
 sivgo-render = { path = "crates/render" }
 sivgo-path-ops = { path = "crates/path-ops" }
 sivgo-text = { path = "crates/text" }
-sivgo-filters = { path = "crates/filters" }
 sivgo-trace = { path = "crates/trace" }
 sivgo-io = { path = "crates/io" }
 sivgo-core = { path = "crates/core" }
@@ -43,7 +42,6 @@ sivgo-agent = { path = "crates/agent" }
 # External dependencies
 kurbo = "0.13"
 tiny-skia = "0.12"
-tiny-skia-path = "0.12"
 roxmltree = "0.21"
 xmlwriter = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }

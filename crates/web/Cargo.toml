@@ -30,8 +30,10 @@ env_logger = { workspace = true }
 png = { workspace = true }
 jsonwebtoken = "9"
 argon2 = "0.5"
+rusqlite = { version = "0.43", features = ["bundled", "uuid", "chrono", "serde_json"] }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # `test` brings in salvo's TestClient, used by the route tests.
 salvo = { workspace = true, features = ["test"] }
 tokio = { workspace = true }

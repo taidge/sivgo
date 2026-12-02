@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 sivgo-math = { workspace = true }
 sivgo-dom = { workspace = true }
+sivgo-style = { workspace = true }
 sivgo-path-ops = { workspace = true }
 sivgo-text = { workspace = true }
 # Collaboration operations have to cross a network to be useful.

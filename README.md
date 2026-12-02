@@ -36,7 +36,7 @@ sivgo-filters
 sivgo-trace   math
 sivgo-render  math + dom + style + text + filters
 sivgo-io      math + dom + render + trace
-sivgo-core    math + dom + path-ops + text
+sivgo-core    math + dom + style + path-ops + text
 sivgo-plugin  math + dom
 sivgo-agent   dom
 sivgo-ui      math + core + dom + render
@@ -49,18 +49,13 @@ sivgo-web     dom + render + agent
 - **Rust** 1.99+ (install via [rustup](https://rustup.rs))
 - **just** command runner (install via `cargo install just`)
 
-The native UI uses [Glory 0.7.0](https://crates.io/crates/glory/0.7.0) and
-[Sapid 0.7.1](https://crates.io/crates/sapid/0.7.1) from crates.io. Apace and
-Wingy are also resolved from crates.io. Use `cargo test --workspace --locked`
+The native UI uses Glory, Sapid and Kartis 0.10.0, with Apace 0.4.0 and Wingy 0.31.2. The workspace manifest and lockfile specify the tested versions. Use `cargo test --workspace --locked`
 to verify the checked-in dependency set. Cargo inherits the caller's build
 environment. Run `cargo metadata --no-deps --format-version 1` in this workspace
 to find its effective `target_directory`. The previous Dioxus app is preserved
 on `old-dioxus`.
 
-Verified against crates.io on 2026-11-12: Glory 0.7.0 and Sapid 0.7.1 are
-the latest stable releases. Both manifest and lockfile already use them.
-
-No external database is required for the current development backend; `sivgo-web` uses in-memory stores.
+The standalone server stores accounts, linked sign-ins, documents, revision history, shares, assets, and preferences in SQLite. The default database is `sivgo.sqlite3` in the working directory. Set `SIVGO_DATABASE_PATH` to a file on persistent local storage, or use `:memory:` for a disposable session. Multiple processes on the same host can share the file. For a live backup, use SQLite’s online backup command (`.backup`) and restore the backup before starting the server.
 
 See the [Inkscape comparison and development history](docs/inkscape-parity.md)
 for current feature gaps and the order of work.
@@ -84,8 +79,7 @@ just serve
 just render examples/basic_shapes.svg output.png
 ```
 
-For local development, `sivgo-web` uses an in-memory store and permissive
-CORS defaults. Production runs must set a non-default `JWT_SECRET`, set
+For local development, `sivgo-web` uses permissive CORS defaults. Production runs must set a non-default `JWT_SECRET`, set
 `SIVGO_ENV=production`, and provide exact frontend origins through
 `CORS_ALLOWED_ORIGINS`, for example:
 
@@ -100,6 +94,12 @@ When the server is reachable only through a trusted reverse proxy that
 sanitizes client-IP headers, set `TRUST_PROXY_HEADERS=true`. Leave it unset for
 direct deployments so forged `X-Forwarded-For` values cannot bypass rate
 limiting.
+
+## Document API
+
+Creating or reading a document returns its integer `revision`. Include that number as `base_revision` on each PUT, including title changes. A successful save returns the next revision. On HTTP 409, fetch the latest drawing and reconcile the edits before retrying. HTTP 428 signals a missing base revision.
+
+Document and version lists return metadata in pages of 50 by default. Use `limit` (1–100) and `offset` to paginate. Existing clients that need complete list items can use `include_content=true`. Owners can fetch a single snapshot at `GET /api/v1/documents/{id}/versions/{version}`. Public share links are view-only. Authenticated recipients of a direct share can read the current revision through their link or the document GET endpoint. Recipients with Edit permission can save using the document PUT endpoint. Revocation and expiry apply to subsequent reads and saves.
 
 ## Desktop file recovery
 
@@ -161,10 +161,9 @@ sivgo/
   crates/                  # All 15 library and binary crates
   docs/                    # Architecture docs
   examples/                # Sample SVG files
-  tests/visual/            # Comparison helpers and SVG corpus for the render smoke tests
-                           # (no committed reference images yet, so these check
-                           #  that rendering is non-empty and deterministic)
-  crates/dom/benches/      # Workspace performance benchmarks
+  tests/visual/            # SVG corpus for deterministic renders and reference-pixel tests
+  crates/dom/benches/      # DOM parsing and serialization benchmarks
+  crates/render/benches/   # Reference-heavy frame rendering benchmark
   fuzz/                    # Fuzz testing targets
   .github/workflows/       # CI pipeline
 ```

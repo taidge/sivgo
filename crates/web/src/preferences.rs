@@ -1,10 +1,10 @@
 //! User preferences synchronisation.
 //!
-//! Stores per-user editor preferences in memory so they can be synced
+//! Stores per-user editor preferences in SQLite so they can be synced
 //! across devices.  Supports full replacement and partial (merge) updates.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use crate::{errors::ApiError, store::Store};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -37,56 +37,70 @@ impl Default for UserPreferences {
     }
 }
 
-/// Thread-safe, in-memory preferences store keyed by user id.
-#[derive(Debug, Clone)]
-pub struct PreferencesStore {
-    prefs: Arc<RwLock<HashMap<Uuid, UserPreferences>>>,
+/// Preferences keyed by user id in the shared database.
+#[derive(Debug, Clone, Default)]
+pub struct PreferencesStore(Store);
+
+impl From<Store> for PreferencesStore {
+    fn from(db: Store) -> Self {
+        Self(db)
+    }
 }
 
 impl PreferencesStore {
-    /// Create a new, empty preferences store.
     pub fn new() -> Self {
-        Self {
-            prefs: Arc::new(RwLock::new(HashMap::new())),
+        Self::default()
+    }
+
+    fn load(db: &rusqlite::Connection, id: Uuid) -> Result<Option<UserPreferences>, ApiError> {
+        let text: Option<String> = db
+            .query_row("SELECT body FROM preferences WHERE user_id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        text.map(|value| {
+            serde_json::from_str(&value)
+                .map_err(|_| ApiError::internal("Invalid stored preferences"))
+        })
+        .transpose()
+    }
+
+    pub fn get(&self, id: Uuid) -> Result<Option<UserPreferences>, ApiError> {
+        Self::load(&self.0.connection(), id)
+    }
+
+    fn save(db: &rusqlite::Connection, id: Uuid, prefs: &UserPreferences) -> Result<(), ApiError> {
+        let value = serde_json::to_value(prefs)
+            .map_err(|_| ApiError::internal("Cannot encode preferences"))?;
+        db.execute(
+            "INSERT INTO preferences VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET body=excluded.body",
+            params![id, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn set(&self, id: Uuid, prefs: &UserPreferences) -> Result<(), ApiError> {
+        Self::save(&self.0.connection(), id, prefs)
+    }
+
+    pub fn merge(&self, id: Uuid, partial: serde_json::Value) -> Result<UserPreferences, ApiError> {
+        let fields = partial
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("Expected an object"))?;
+        let mut db = self.0.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = Self::load(&tx, id)?.unwrap_or_default();
+        let mut base = serde_json::to_value(current)
+            .map_err(|_| ApiError::internal("Cannot encode preferences"))?;
+        for (key, value) in fields {
+            base[key] = value.clone();
         }
-    }
-
-    /// Get the preferences for a user, or `None` if not yet stored.
-    pub fn get(&self, user_id: Uuid) -> Option<UserPreferences> {
-        crate::lock::read(&self.prefs).get(&user_id).cloned()
-    }
-
-    /// Set (replace) the full preferences for a user.
-    pub fn set(&self, user_id: Uuid, prefs: UserPreferences) {
-        crate::lock::write(&self.prefs).insert(user_id, prefs);
-    }
-
-    /// Merge a partial JSON value into the existing preferences for a user.
-    ///
-    /// Only the keys present in `partial` are updated; the rest remain
-    /// unchanged.  If the user has no stored preferences yet, the defaults
-    /// are used as the base.
-    pub fn merge(&self, user_id: Uuid, partial: serde_json::Value) {
-        let mut store = crate::lock::write(&self.prefs);
-        let current = store.get(&user_id).cloned().unwrap_or_default();
-
-        // Serialize current to JSON, merge, then deserialize back.
-        let mut base = serde_json::to_value(&current).unwrap_or(serde_json::Value::Null);
-        if let (Some(base_obj), Some(partial_obj)) = (base.as_object_mut(), partial.as_object()) {
-            for (key, value) in partial_obj {
-                base_obj.insert(key.clone(), value.clone());
-            }
-        }
-
-        if let Ok(merged) = serde_json::from_value::<UserPreferences>(base) {
-            store.insert(user_id, merged);
-        }
-    }
-}
-
-impl Default for PreferencesStore {
-    fn default() -> Self {
-        Self::new()
+        let merged = serde_json::from_value(base)
+            .map_err(|e| ApiError::bad_request(format!("Invalid preferences: {e}")))?;
+        Self::save(&tx, id, &merged)?;
+        tx.commit()?;
+        Ok(merged)
     }
 }
 
@@ -97,7 +111,7 @@ mod tests {
     #[test]
     fn get_returns_none_for_unknown_user() {
         let store = PreferencesStore::new();
-        assert!(store.get(Uuid::new_v4()).is_none());
+        assert!(store.get(Uuid::new_v4()).unwrap().is_none());
     }
 
     #[test]
@@ -114,9 +128,9 @@ mod tests {
             recent_colors: vec!["#ff0000".to_string()],
             custom_shortcuts: vec![("Ctrl+S".to_string(), "save".to_string())],
         };
-        store.set(user_id, prefs.clone());
+        store.set(user_id, &prefs).unwrap();
 
-        let got = store.get(user_id).expect("should exist");
+        let got = store.get(user_id).unwrap().expect("should exist");
         assert_eq!(got.theme, "dark");
         assert_eq!(got.default_unit, "mm");
         assert!(!got.grid_visible);
@@ -129,15 +143,15 @@ mod tests {
         let store = PreferencesStore::new();
         let user_id = Uuid::new_v4();
         // Start with defaults.
-        store.set(user_id, UserPreferences::default());
+        store.set(user_id, &UserPreferences::default()).unwrap();
 
         let partial = serde_json::json!({
             "theme": "dark",
             "autosave_interval": 120
         });
-        store.merge(user_id, partial);
+        store.merge(user_id, partial).unwrap();
 
-        let got = store.get(user_id).unwrap();
+        let got = store.get(user_id).unwrap().unwrap();
         assert_eq!(got.theme, "dark");
         assert_eq!(got.autosave_interval, 120);
         // Unchanged fields keep their defaults.

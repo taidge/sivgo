@@ -68,12 +68,16 @@ pub async fn oauth_login(req: &mut Request, depot: &mut Depot, res: &mut Respons
 ///
 /// Handles the OAuth2 callback after the user authorizes the app.
 #[handler]
-pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+pub async fn oauth_callback(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), ApiError> {
     let code: String = match req.query("code") {
         Some(c) => c,
         None => {
             ApiError::bad_request("Missing code parameter").write_to(res);
-            return;
+            return Ok(());
         }
     };
 
@@ -81,7 +85,7 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
         Some(s) => s,
         None => {
             ApiError::bad_request("Missing state parameter").write_to(res);
-            return;
+            return Ok(());
         }
     };
 
@@ -89,7 +93,7 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
         Ok(c) => c.clone(),
         Err(_) => {
             ApiError::internal("Config unavailable").write_to(res);
-            return;
+            return Ok(());
         }
     };
 
@@ -100,14 +104,14 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
         Some(provider_name) => provider_name,
         None => {
             ApiError::bad_request("Invalid or expired OAuth state").write_to(res);
-            return;
+            return Ok(());
         }
     };
     let provider = match OAuthProvider::parse_name(&provider_name) {
         Some(provider) => provider,
         None => {
             ApiError::bad_request(format!("Unsupported provider: {provider_name}")).write_to(res);
-            return;
+            return Ok(());
         }
     };
 
@@ -115,7 +119,7 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
         Ok(client) => client,
         Err(_) => {
             ApiError::internal("OAuth client unavailable").write_to(res);
-            return;
+            return Ok(());
         }
     };
 
@@ -123,7 +127,7 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
         Ok(token) => token,
         Err(e) => {
             ApiError::bad_request(format!("Token exchange failed: {e}")).write_to(res);
-            return;
+            return Ok(());
         }
     };
 
@@ -131,7 +135,7 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
         Ok(info) => info,
         Err(e) => {
             ApiError::bad_request(format!("Userinfo request failed: {e}")).write_to(res);
-            return;
+            return Ok(());
         }
     };
 
@@ -142,18 +146,18 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
         Ok(s) => s.clone(),
         Err(_) => {
             ApiError::internal("Store unavailable").write_to(res);
-            return;
+            return Ok(());
         }
     };
 
     if info.email.is_empty() {
         ApiError::bad_request("OAuth provider did not supply an email").write_to(res);
-        return;
+        return Ok(());
     }
 
     if info.provider_user_id.is_empty() {
         ApiError::bad_request("OAuth provider did not supply a subject id").write_to(res);
-        return;
+        return Ok(());
     }
 
     // Resolve by the provider's own identifier, never by email address. An
@@ -161,20 +165,9 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
     // any matching address take over an existing local account, in either
     // direction.
     let provider_name = provider.name();
-    let user = match store.find_user_by_oauth_identity(provider_name, &info.provider_user_id) {
+    let user = match store.find_user_by_oauth_identity(provider_name, &info.provider_user_id)? {
         Some(user) => user,
         None => {
-            if store.find_user_by_email(&info.email).is_some() {
-                // The address already belongs to an account this identity is
-                // not bound to. Linking the two is a deliberate act that has
-                // to be done from an authenticated session, not inferred here.
-                ApiError::conflict(
-                    "an account already exists for this email; sign in and link the provider",
-                )
-                .write_to(res);
-                return;
-            }
-
             // OAuth-only account: store a hash of a random secret as the
             // password so the local password login path can never match.
             let placeholder = hash_password(&uuid::Uuid::new_v4().to_string());
@@ -183,9 +176,13 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
             } else {
                 info.name.clone()
             };
-            let created = store.create_user(&info.email, &username, &placeholder);
-            store.link_oauth_identity(provider_name, &info.provider_user_id, created.id);
-            created
+            store.get_or_create_oauth_user(
+                provider_name,
+                &info.provider_user_id,
+                &info.email,
+                &username,
+                &placeholder,
+            )?
         }
     };
 
@@ -202,4 +199,5 @@ pub async fn oauth_callback(req: &mut Request, depot: &mut Depot, res: &mut Resp
         token: session_token,
         user,
     }));
+    Ok(())
 }

@@ -1,8 +1,7 @@
 ﻿//! Data models for the Sivgo web API.
 //!
 //! These are the API-level types used in request/response bodies and in
-//! the in-memory document store. When a database backend is added later,
-//! these will map to Diesel models.
+//! the document store.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -30,6 +29,7 @@ pub struct Document {
     pub id: Uuid,
     pub owner_id: Uuid,
     pub title: String,
+    pub revision: i64,
     pub svg_content: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -40,7 +40,7 @@ pub struct Document {
 pub struct DocumentVersion {
     pub id: Uuid,
     pub document_id: Uuid,
-    pub version: i32,
+    pub version: i64,
     pub svg_content: String,
     pub created_at: DateTime<Utc>,
 }
@@ -97,6 +97,8 @@ pub struct CreateDocumentRequest {
 /// Body for `PUT /api/v1/documents/:id`.
 #[derive(Debug, Deserialize)]
 pub struct UpdateDocumentRequest {
+    /// The revision returned by the last GET or successful save.
+    pub base_revision: Option<i64>,
     pub title: Option<String>,
     pub svg_content: Option<String>,
 }

@@ -77,6 +77,99 @@ pub struct NodeTool {
 }
 
 impl NodeTool {
+    fn selected_anchor<'a>(
+        &self,
+        doc: &'a SvgDocument,
+        selection: &SelectionSet,
+    ) -> Option<(NodeId, &'a BezPath, usize)> {
+        let (id, path) = selected_path(doc, selection)?;
+        let index = self.selected_element?;
+        (Some(id) == self.selected_path && index < path.element_count())
+            .then_some((id, path, index))
+    }
+
+    pub fn anchor_controls(&self, doc: &SvgDocument, selection: &SelectionSet) -> (bool, bool) {
+        let Some((_, path, index)) = self.selected_anchor(doc, selection) else {
+            return (false, false);
+        };
+        let elements = path.elements();
+        let segment = index > 0 && cubic_controls(&elements, index).is_some();
+        (
+            segment,
+            segment && cubic_controls(&elements, index + 1).is_some(),
+        )
+    }
+
+    pub fn segment_command(
+        &self,
+        doc: &SvgDocument,
+        selection: &SelectionSet,
+        curve: bool,
+    ) -> Option<ModifyPathCommand> {
+        let (id, path, index) = self.selected_anchor(doc, selection)?;
+        let elements = path.elements();
+        let is_curve = match elements[index] {
+            PathSegment::LineTo(_) => false,
+            PathSegment::QuadTo(..) | PathSegment::CurveTo(..) => true,
+            _ => return None,
+        };
+        if curve == is_curve {
+            return None;
+        }
+        Some(ModifyPathCommand::new(
+            id,
+            path.clone(),
+            path_with_toggled_segment(path, index),
+        ))
+    }
+
+    /// Align the two handles at an interior anchor, preserving the outer controls.
+    pub fn smooth_command(
+        &self,
+        doc: &SvgDocument,
+        selection: &SelectionSet,
+        symmetric: bool,
+    ) -> Option<ModifyPathCommand> {
+        let (id, path, index) = self.selected_anchor(doc, selection)?;
+        let mut elements = path.elements();
+        let (previous, outer_left, left, anchor) = cubic_controls(&elements, index)?;
+        let (_, right, outer_right, next) = cubic_controls(&elements, index + 1)?;
+        let distance = previous.distance(next);
+        if distance <= f64::EPSILON {
+            return None;
+        }
+        let (dx, dy) = (
+            (next.x - previous.x) / distance,
+            (next.y - previous.y) / distance,
+        );
+        let (mut incoming, mut outgoing) = (left.distance(anchor), right.distance(anchor));
+        if symmetric {
+            incoming = (incoming + outgoing) * 0.5;
+            outgoing = incoming;
+        }
+        elements[index] = PathSegment::CurveTo(
+            outer_left,
+            Point::new(anchor.x - dx * incoming, anchor.y - dy * incoming),
+            anchor,
+        );
+        elements[index + 1] = PathSegment::CurveTo(
+            Point::new(anchor.x + dx * outgoing, anchor.y + dy * outgoing),
+            outer_right,
+            next,
+        );
+        let mut edited = BezPath::new();
+        for segment in elements {
+            match segment {
+                PathSegment::MoveTo(p) => edited.move_to(p),
+                PathSegment::LineTo(p) => edited.line_to(p),
+                PathSegment::QuadTo(q, end) => edited.quad_to(q, end),
+                PathSegment::CurveTo(a, b, end) => edited.curve_to(a, b, end),
+                PathSegment::ClosePath => edited.close(),
+            }
+        }
+        (edited != *path).then(|| ModifyPathCommand::new(id, path.clone(), edited))
+    }
+
     pub fn new() -> Self {
         Self {
             state: NodeState::Idle,
@@ -91,6 +184,32 @@ impl Default for NodeTool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn cubic_controls(elements: &[PathSegment], index: usize) -> Option<(Point, Point, Point, Point)> {
+    let start = match *elements.get(index.checked_sub(1)?)? {
+        PathSegment::MoveTo(p)
+        | PathSegment::LineTo(p)
+        | PathSegment::QuadTo(_, p)
+        | PathSegment::CurveTo(_, _, p) => p,
+        PathSegment::ClosePath => return None,
+    };
+    Some(match *elements.get(index)? {
+        PathSegment::LineTo(end) => (
+            start,
+            start.lerp(end, 1. / 3.),
+            start.lerp(end, 2. / 3.),
+            end,
+        ),
+        PathSegment::QuadTo(control, end) => (
+            start,
+            start.lerp(control, 2. / 3.),
+            end.lerp(control, 2. / 3.),
+            end,
+        ),
+        PathSegment::CurveTo(a, b, end) => (start, a, b, end),
+        _ => return None,
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-﻿//! PDF export for SVG documents.
+//! PDF export for SVG documents.
 //!
 //! Generates PDF 1.4 files from an [`sivgo_dom::SvgDocument`] using raw PDF
 //! syntax (no external PDF library required).  Supports single-page and
@@ -41,7 +41,7 @@ impl Default for PdfExportOptions {
 
 /// A minimal incremental PDF writer that tracks object offsets for the xref
 /// table and assembles the final byte stream.
-struct PdfWriter {
+pub(super) struct PdfWriter {
     buf: Vec<u8>,
     /// Byte offset of each object (1-indexed; index 0 is unused).
     offsets: Vec<usize>,
@@ -49,7 +49,7 @@ struct PdfWriter {
 }
 
 impl PdfWriter {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut w = PdfWriter {
             buf: Vec::new(),
             offsets: vec![0], // placeholder for object 0
@@ -60,14 +60,14 @@ impl PdfWriter {
     }
 
     /// Reserve the next object number without writing anything yet.
-    fn reserve_obj(&mut self) -> u32 {
+    pub(super) fn reserve_obj(&mut self) -> u32 {
         let n = self.next_obj;
         self.next_obj += 1;
         n
     }
 
     /// Begin an indirect object and return its number.
-    fn begin_obj(&mut self) -> u32 {
+    pub(super) fn begin_obj(&mut self) -> u32 {
         let n = self.next_obj;
         self.next_obj += 1;
         // Pad offsets vector if we skipped some (from reserve_obj).
@@ -81,7 +81,7 @@ impl PdfWriter {
     }
 
     /// Begin a previously reserved object.
-    fn begin_reserved_obj(&mut self, n: u32) {
+    pub(super) fn begin_reserved_obj(&mut self, n: u32) {
         while self.offsets.len() <= n as usize {
             self.offsets.push(0);
         }
@@ -90,17 +90,17 @@ impl PdfWriter {
         self.buf.extend_from_slice(header.as_bytes());
     }
 
-    fn end_obj(&mut self) {
+    pub(super) fn end_obj(&mut self) {
         self.buf.extend_from_slice(b"endobj\n");
     }
 
-    fn write_raw(&mut self, data: &[u8]) {
+    pub(super) fn write_raw(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
     }
 
     /// Write the cross-reference table and trailer, then return the final
     /// byte buffer.
-    fn finish(mut self, catalog_obj: u32, info_obj: Option<u32>) -> Vec<u8> {
+    pub(super) fn finish(mut self, catalog_obj: u32, info_obj: Option<u32>) -> Vec<u8> {
         let xref_offset = self.buf.len();
         let num_objects = self.offsets.len();
 
@@ -137,13 +137,34 @@ impl PdfWriter {
 /// Render the document's visible elements into a PDF content stream string.
 /// The coordinate system is flipped so that SVG's top-left origin maps to
 /// PDF's bottom-left origin.
-fn render_content_stream(doc: &SvgDocument, page_height: f64) -> String {
+pub(super) fn render_content_stream(
+    doc: &SvgDocument,
+    page_width: f64,
+    page_height: f64,
+) -> String {
     let mut cs = String::new();
 
     // Flip Y axis: PDF origin is bottom-left, SVG is top-left.
     cs.push_str(&format!("1 0 0 -1 0 {h} cm\n", h = fmt_f64(page_height)));
 
     if let Some(root) = doc.root() {
+        cs.push_str(&format!(
+            "0 0 {} {} re W n\n",
+            fmt_f64(page_width),
+            fmt_f64(page_height)
+        ));
+        if let Some(SvgElement::Svg(attrs)) = doc.get_node(root).map(|node| &node.element) {
+            if let Some(view_box) = &attrs.view_box {
+                let transform = sivgo_render::renderer::compute_viewbox_to_viewport_transform(
+                    view_box,
+                    page_width,
+                    page_height,
+                    attrs.preserve_aspect_ratio.as_ref(),
+                );
+                let [a, b, c, d, e, f] = transform.as_coeffs().map(fmt_f64);
+                cs.push_str(&format!("{a} {b} {c} {d} {e} {f} cm\n"));
+            }
+        }
         render_node(doc, root, &mut cs);
     }
 
@@ -417,7 +438,7 @@ fn apply_fill_stroke(pres: &PresentationAttrs, cs: &mut String) {
 }
 
 /// Format an f64 for PDF output (compact, no trailing zeros).
-fn fmt_f64(v: f64) -> String {
+pub(super) fn fmt_f64(v: f64) -> String {
     if v == v.round() && v.abs() < 1e12 {
         format!("{}", v as i64)
     } else {
@@ -452,7 +473,7 @@ pub fn export_pdf(doc: &SvgDocument, options: &PdfExportOptions) -> Vec<u8> {
     let page_obj = w.reserve_obj(); // 3
 
     // --- Content stream ---
-    let stream_content = render_content_stream(doc, height);
+    let stream_content = render_content_stream(doc, width, height);
     let stream_bytes = stream_content.as_bytes();
 
     let stream_obj = w.begin_obj();
@@ -534,7 +555,7 @@ pub fn export_pdf_multipage(pages: &[&SvgDocument], options: &PdfExportOptions) 
     // Write content streams and page objects.
     let mut stream_objs = Vec::with_capacity(num_pages);
     for (i, doc) in pages.iter().enumerate() {
-        let stream_content = render_content_stream(doc, height);
+        let stream_content = render_content_stream(doc, width, height);
         let stream_bytes = stream_content.as_bytes();
 
         let stream_obj = w.begin_obj();
@@ -596,7 +617,7 @@ pub fn export_pdf_multipage(pages: &[&SvgDocument], options: &PdfExportOptions) 
 }
 
 /// Escape special characters in a PDF string literal.
-fn pdf_escape_string(s: &str) -> String {
+pub(super) fn pdf_escape_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

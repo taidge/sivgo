@@ -50,21 +50,18 @@ impl PerlinNoise {
             (*s >> 16) & 0x7fff
         };
 
-        for k in 0..4 {
-            for i in 0..B_SIZE {
+        for channel in &mut self.gradient {
+            for (i, gradient) in channel.iter_mut().take(B_SIZE).enumerate() {
                 self.lattice_selector[i] = i;
-                for j in 0..2 {
+                for component in &mut *gradient {
                     let v = next(&mut s);
-                    self.gradient[k][i][j] =
-                        ((v as f64 % (2 * B_SIZE) as f64) - B_SIZE as f64) / B_SIZE as f64;
+                    *component = ((v as f64 % (2 * B_SIZE) as f64) - B_SIZE as f64) / B_SIZE as f64;
                 }
                 // Normalize gradient
-                let d = (self.gradient[k][i][0] * self.gradient[k][i][0]
-                    + self.gradient[k][i][1] * self.gradient[k][i][1])
-                    .sqrt();
+                let d = (gradient[0] * gradient[0] + gradient[1] * gradient[1]).sqrt();
                 if d > 0.0 {
-                    self.gradient[k][i][0] /= d;
-                    self.gradient[k][i][1] /= d;
+                    gradient[0] /= d;
+                    gradient[1] /= d;
                 }
             }
         }
@@ -78,8 +75,8 @@ impl PerlinNoise {
         // Duplicate the table
         for i in 0..B_SIZE + 2 {
             self.lattice_selector[B_SIZE + i] = self.lattice_selector[i];
-            for k in 0..4 {
-                self.gradient[k][B_SIZE + i] = self.gradient[k][i];
+            for channel in &mut self.gradient {
+                channel[B_SIZE + i] = channel[i];
             }
         }
     }

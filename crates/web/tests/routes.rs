@@ -106,7 +106,7 @@ async fn document_update_and_delete_reach_their_handlers() {
 
     let res = TestClient::put(format!("{BASE}/api/v1/documents/{id}"))
         .add_header("authorization", format!("Bearer {token}"), true)
-        .json(&json!({ "title": "After" }))
+        .json(&json!({ "title": "After", "base_revision":1 }))
         .send(&service)
         .await;
     assert_eq!(res.status_code, Some(StatusCode::OK), "PUT must be routed");
@@ -308,6 +308,26 @@ async fn documents_larger_than_the_transport_default_are_accepted() {
 }
 
 #[tokio::test]
+async fn png_export_returns_straight_rgba_on_a_transparent_background() {
+    let mut res = TestClient::post(format!("{BASE}/api/v1/export"))
+        .json(&json!({
+            "svg_content": r#"<svg width="4" height="2"><rect x="2" width="2" height="2" fill="red" fill-opacity="0.5"/></svg>"#,
+            "format": "Png", "width": 4, "height": 2
+        }))
+        .send(&service())
+        .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+    let payload = res.take_bytes(None).await.unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(payload))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
+    assert_eq!(&pixels[12..16], &[255, 0, 0, 128]);
+}
+
+#[tokio::test]
 async fn export_refuses_to_read_local_files_through_image_href() {
     // `<image href>` is attacker controlled on this public endpoint. Rendering
     // must not touch the file system, whatever the path says.
@@ -418,7 +438,7 @@ async fn version_history_is_capped() {
     for i in 0..(cap + 10) {
         let res = TestClient::put(format!("{BASE}/api/v1/documents/{id}"))
             .add_header("authorization", format!("Bearer {token}"), true)
-            .json(&json!({ "title": format!("v{i}") }))
+            .json(&json!({ "svg_content": format!("<svg><title>v{i}</title></svg>"), "base_revision": i+1 }))
             .send(&service)
             .await;
         assert_eq!(res.status_code, Some(StatusCode::OK));
@@ -429,12 +449,10 @@ async fn version_history_is_capped() {
         .send(&service)
         .await;
     let versions: Value = res.take_json().await.expect("versions response");
-    let count = versions.as_array().map(Vec::len).unwrap_or(0);
-    assert!(
-        count <= cap,
-        "history should be capped at {cap} entries, found {count}"
-    );
-    assert!(count > 0, "some history should remain");
+    let entries = versions.as_array().unwrap();
+    assert_eq!(entries.len(), cap);
+    assert_eq!(entries.first().unwrap()["version"], 12);
+    assert_eq!(entries.last().unwrap()["version"], cap + 11);
 }
 
 #[tokio::test]
@@ -473,33 +491,57 @@ async fn an_oauth_login_cannot_take_over_an_existing_password_account() {
     use sivgo_web::store::Store;
 
     let store = Store::new();
-    let victim = store.create_user("victim@example.com", "victim", "hash");
+    let victim = store
+        .create_user("victim@example.com", "victim", "hash")
+        .unwrap();
 
     // No identity is bound yet, so the address alone must not resolve.
     assert!(
         store
             .find_user_by_oauth_identity("google", "attacker-subject")
+            .unwrap()
             .is_none(),
         "an unbound identity must not resolve to any account"
     );
 
-    // Binding is explicit, and only then does the identity resolve.
-    store.link_oauth_identity("google", "victim-subject", victim.id);
+    assert!(store
+        .get_or_create_oauth_user(
+            "google",
+            "victim-subject",
+            "victim@example.com",
+            "victim",
+            "different hash"
+        )
+        .is_err());
+    let separate = store
+        .get_or_create_oauth_user(
+            "google",
+            "victim-subject",
+            "other@example.com",
+            "other",
+            "hash",
+        )
+        .unwrap();
+    assert_ne!(separate.id, victim.id);
     assert_eq!(
         store
             .find_user_by_oauth_identity("google", "victim-subject")
-            .map(|u| u.id),
-        Some(victim.id)
+            .unwrap()
+            .unwrap()
+            .id,
+        separate.id
     );
 
     // A different subject on the same provider is still a different person.
     assert!(store
         .find_user_by_oauth_identity("google", "someone-else")
+        .unwrap()
         .is_none());
 
     // So is the same subject on a different provider.
     assert!(store
         .find_user_by_oauth_identity("github", "victim-subject")
+        .unwrap()
         .is_none());
 }
 

@@ -65,3 +65,16 @@ impl ApiError {
         res.render(Json(self));
     }
 }
+
+impl Scribe for ApiError {
+    fn render(self, res: &mut Response) {
+        self.write_to(res);
+    }
+}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(error: rusqlite::Error) -> Self {
+        log::error!("SQLite operation failed: {error}");
+        Self::internal("Storage operation failed")
+    }
+}

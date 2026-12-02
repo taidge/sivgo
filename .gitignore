@@ -39,6 +39,8 @@ fuzz/artifacts/
 # Database
 *.sqlite
 *.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
 *.db
 
 # Coverage

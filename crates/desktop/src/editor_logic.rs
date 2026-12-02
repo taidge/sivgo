@@ -242,9 +242,6 @@ struct DocumentDefaults {
     width_px: f64,
     height_px: f64,
     background_color: String,
-    title: String,
-    author: String,
-    description: String,
     grid_enabled: bool,
     grid_spacing_x: f64,
     grid_spacing_y: f64,
@@ -258,9 +255,6 @@ impl Default for DocumentDefaults {
             width_px: CANVAS_WIDTH as f64,
             height_px: CANVAS_HEIGHT as f64,
             background_color: "#ffffff".to_string(),
-            title: String::new(),
-            author: String::new(),
-            description: String::new(),
             grid_enabled: false,
             grid_spacing_x: 10.0,
             grid_spacing_y: 10.0,
@@ -287,9 +281,6 @@ impl DocumentDefaults {
             width_px,
             height_px,
             background_color: page_color(engine),
-            title: root_text(engine, "title"),
-            author: root_text(engine, "metadata"),
-            description: root_text(engine, "desc"),
             grid_enabled: grid_visible(engine),
             grid_spacing_x: grid_spacing,
             grid_spacing_y: grid_spacing,
@@ -2956,14 +2947,8 @@ fn run_cli() {
                 eprintln!("Error parsing '{}': {}", input.display(), e);
                 process::exit(1);
             });
-            let mut backend = TinySkiaBackend::new(width, height);
-            DocumentRenderer::render(&doc, &mut backend);
-            let png_data = backend.pixmap().encode_png().unwrap_or_else(|e| {
-                eprintln!("PNG encoding failed: {}", e);
-                process::exit(1);
-            });
-            fs::write(&output, &png_data).unwrap_or_else(|e| {
-                eprintln!("Error writing '{}': {}", output.display(), e);
+            sivgo_io::export_png(&doc, &output, width, height).unwrap_or_else(|e| {
+                eprintln!("Failed to export '{}': {}", output.display(), e);
                 process::exit(1);
             });
             println!(
@@ -3554,23 +3539,6 @@ fn safe_page_file_stem(label: &str, index: usize) -> String {
     }
 }
 
-fn export_pages_svg_to_folder(engine: &EditorEngine, folder: &Path) -> Result<usize, String> {
-    let exports = engine.export_all_pages_svg();
-    if exports.is_empty() {
-        return Err("Document has no pages to export".to_string());
-    }
-
-    let mut written = 0usize;
-    for (idx, (label, svg)) in exports.into_iter().enumerate() {
-        let stem = safe_page_file_stem(&label, idx + 1);
-        let path = folder.join(format!("{:03}_{stem}.svg", idx + 1));
-        fs::write(&path, svg.as_bytes())
-            .map_err(|err| format!("Failed to write {}: {err}", path.display()))?;
-        written += 1;
-    }
-    Ok(written)
-}
-
 fn export_pages_pdf(engine: &EditorEngine, path: &Path) -> Result<usize, String> {
     let pages = engine.get_pages();
     if pages.is_empty() {
@@ -3725,22 +3693,6 @@ fn copy_svg_to_native_clipboard(svg: &str) {
         Err(err) => {
             log::warn!("System clipboard unavailable, using in-process clipboard: {err}");
             let _ = copy_svg_to_stub_clipboard(svg);
-        }
-    }
-}
-
-fn copy_text_to_native_clipboard(text: &str) {
-    if text.trim().is_empty() {
-        return;
-    }
-
-    match ClipboardManager::new().and_then(|mut clipboard| clipboard.copy_text(text)) {
-        Ok(()) => {
-            let _ = copy_text_to_stub_clipboard(text);
-        }
-        Err(err) => {
-            log::warn!("System clipboard unavailable, using in-process text clipboard: {err}");
-            let _ = copy_text_to_stub_clipboard(text);
         }
     }
 }
@@ -3998,16 +3950,6 @@ fn apply_document_defaults_to_engine(engine: &mut EditorEngine, defaults: &Docum
     engine.snapping.prefs.grid_spacing = defaults.grid_spacing_x;
     engine.snapping.prefs.snap_to_grid = defaults.snap_to_grid;
     engine.snapping.prefs.snap_to_guides = defaults.snap_to_guides;
-
-    if !defaults.title.is_empty() {
-        engine.set_document_title(defaults.title);
-    }
-    if !defaults.author.is_empty() {
-        engine.set_document_metadata(defaults.author);
-    }
-    if !defaults.description.is_empty() {
-        engine.set_document_description(defaults.description);
-    }
 }
 
 fn document_pixel_size(engine: &EditorEngine) -> (u32, u32) {
@@ -5259,14 +5201,8 @@ fn handle_editor_action(
         }
         "file.export_pages_svg" => {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                let result = {
-                    let eng = engine.read();
-                    export_pages_svg_to_folder(&eng, &folder)
-                };
-                match result {
-                    Ok(count) => info!("Exported {count} SVG page(s) to {}", folder.display()),
-                    Err(err) => log::error!("{err}"),
-                }
+                let pages = engine.read().export_all_pages_svg();
+                page_export::show(pages, &folder);
             }
         }
         "file.export_pages_pdf" => {
@@ -5303,30 +5239,22 @@ fn handle_editor_action(
             engine.write().redo();
             bump_render(render_version);
         }
-        "edit.cut" => {
-            let (svg, plain_text) = {
-                let mut eng = engine.write();
-                let plain_text = eng.selected_plain_text();
+        "edit.cut" | "edit.copy" => {
+            let mut eng = engine.write();
+            if eng.selection.is_empty() {
+                return;
+            }
+            if action == "edit.cut" {
                 eng.cut();
-                (eng.clipboard_svg_text(), plain_text)
-            };
-            if let Some(text) = plain_text {
-                copy_text_to_native_clipboard(&text);
-            } else if let Some(svg) = svg {
+            } else {
+                eng.copy();
+            }
+            if let Some(svg) = eng.clipboard_svg_text() {
                 copy_svg_to_native_clipboard(&svg);
             }
-            bump_render(render_version);
-        }
-        "edit.copy" => {
-            let (svg, plain_text) = {
-                let mut eng = engine.write();
-                eng.copy();
-                (eng.clipboard_svg_text(), eng.selected_plain_text())
-            };
-            if let Some(text) = plain_text {
-                copy_text_to_native_clipboard(&text);
-            } else if let Some(svg) = svg {
-                copy_svg_to_native_clipboard(&svg);
+            drop(eng);
+            if action == "edit.cut" {
+                bump_render(render_version);
             }
         }
         "edit.copy_bitmap" => {

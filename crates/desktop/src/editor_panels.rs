@@ -282,8 +282,30 @@ fn build_editor_part(scope: &Scope, state: AppState, part: EditorPart) -> glory:
             .show_in(scope)?;
         }
         EditorPart::ToolControls => {
+            use sivgo_core::tools::{gradient::GradientTool, node::NodeTool, pencil::PencilTool};
+            let eng = engine.peek();
+            let (node_segment, node_interior) = eng.tools
+                .get::<NodeTool>(ToolId::Node)
+                .filter(|_| active_tool_id == ToolId::Node)
+                .map_or((false, false), |tool| tool.anchor_controls(&eng.document, &eng.selection));
+            let gradient = if active_tool_id == ToolId::Gradient {
+                eng.selected_gradient_stops()
+            } else {
+                None
+            };
+            let radial = eng.tools.get::<GradientTool>(ToolId::Gradient).is_some_and(|tool| tool.radial);
+            let smoothing = eng.tools.get::<PencilTool>(ToolId::Pencil).map_or(0.5, |tool| tool.smoothing());
+            drop(eng);
             ToolControls {
                 active_tool: active_tool_id,
+                node_segment,
+                node_interior,
+                radial,
+                smoothing,
+                selected_stop: gradient.as_ref().map_or(0, |list| list.selected),
+                gradient_stops: gradient.map(|list| {
+                    list.stops.into_iter().map(|(id, stop)| (id, stop.offset)).collect()
+                }),
                 sel_x,
                 sel_y,
                 sel_w,
@@ -296,7 +318,50 @@ fn build_editor_part(scope: &Scope, state: AppState, part: EditorPart) -> glory:
                     let tool_control_font_weight = text_font_weight_value.clone();
                     let tool_control_font_style = text_font_style_value.clone();
                     move |action: ToolControlAction| {
+                        let changes_preferences = matches!(
+                            action,
+                            ToolControlAction::ToggleSnapToGrid | ToolControlAction::ToggleSnapToGuides
+                                | ToolControlAction::ToggleSnapToObjects | ToolControlAction::ToggleSnapToPaths
+                        );
                         match action {
+                            ToolControlAction::SetNodeType(kind) => {
+                                let mut eng = engine.write();
+                                if matches!(kind, sivgo_ui::NodeType::Smooth | sivgo_ui::NodeType::Symmetric) {
+                                    let symmetric = kind == sivgo_ui::NodeType::Symmetric;
+                                    let command = eng.tools.get::<NodeTool>(ToolId::Node).and_then(|tool| {
+                                        tool.smooth_command(&eng.document, &eng.selection, symmetric)
+                                    });
+                                    if let Some(command) = command {
+                                        eng.execute(Box::new(command));
+                                    }
+                                }
+                            }
+                            ToolControlAction::SetSegmentType(kind) => {
+                                let mut eng = engine.write();
+                                let curve = kind == sivgo_ui::SegmentType::Curve;
+                                let command = eng.tools.get::<NodeTool>(ToolId::Node).and_then(|tool| {
+                                    tool.segment_command(&eng.document, &eng.selection, curve)
+                                });
+                                if let Some(command) = command {
+                                    eng.execute(Box::new(command));
+                                }
+                            }
+                            ToolControlAction::SetGradientType(kind) => {
+                                if let Some(tool) = engine.write().tools.get_mut::<GradientTool>(ToolId::Gradient) {
+                                    tool.radial = kind == sivgo_ui::GradientKind::Radial;
+                                }
+                            }
+                            ToolControlAction::SelectStop(id) => {
+                                if let Some(tool) = engine.write().tools.get_mut::<GradientTool>(ToolId::Gradient) {
+                                    tool.selected_stop = Some(id);
+                                }
+                            }
+                            ToolControlAction::AddStop => {
+                                engine.write().add_gradient_stop();
+                            }
+                            ToolControlAction::RemoveStop => {
+                                engine.write().remove_gradient_stop();
+                            }
                             ToolControlAction::ToggleSnapToGrid => {
                                 let next = {
                                     let mut eng = engine.write();
@@ -442,13 +507,11 @@ fn build_editor_part(scope: &Scope, state: AppState, part: EditorPart) -> glory:
                                 engine.write().set_selected_text_font_style(next);
                             }
 
-                            other => {
-                                log::info!("Tool control action is not wired yet: {:?}", other)
-                            }
+                            ToolControlAction::SetShape(_) => return,
                         }
-                        let prefs_snapshot = preferences_state.read().clone();
-                        let defaults_snapshot = document_defaults.read().clone();
-                        persist_desktop_settings(&prefs_snapshot, &defaults_snapshot);
+                        if changes_preferences {
+                            persist_desktop_settings(&preferences_state.peek(), &document_defaults.peek());
+                        }
                         bump_render(render_version);
                     }
                 }),

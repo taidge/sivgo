@@ -1,4 +1,4 @@
-﻿//! Gradient tool: click-drag on a selected element to apply a linear gradient.
+//! Gradient tool: click-drag on a selected element to apply a linear gradient.
 //!
 //! On mouse-down the tool records the start point and the primary selected
 //! element.  During the drag no visual feedback is emitted yet (future work).
@@ -7,8 +7,8 @@
 
 use sivgo_dom::types::{Color, GradientUnits, LengthUnit, Paint, SvgLength};
 use sivgo_dom::{
-    DefsAttrs, LinearGradientAttrs, NodeId, PresentationAttrs, StopAttrs, SvgDocument, SvgElement,
-    SvgNode,
+    DefsAttrs, LinearGradientAttrs, NodeId, PresentationAttrs, RadialGradientAttrs, StopAttrs,
+    SvgDocument, SvgElement, SvgNode,
 };
 use sivgo_math::Point;
 
@@ -52,11 +52,17 @@ enum State {
 #[derive(Debug)]
 pub struct GradientTool {
     state: State,
+    pub radial: bool,
+    pub selected_stop: Option<NodeId>,
 }
 
 impl GradientTool {
     pub fn new() -> Self {
-        Self { state: State::Idle }
+        Self {
+            state: State::Idle,
+            radial: false,
+            selected_stop: None,
+        }
     }
 }
 
@@ -140,7 +146,8 @@ impl Tool for GradientTool {
             .map(|n| n.presentation.clone())
             .unwrap_or_default();
 
-        let cmd = ApplyGradientCommand::new(element_id, start, end, old_pres);
+        let mut cmd = ApplyGradientCommand::new(element_id, start, end, old_pres);
+        cmd.radial = self.radial;
         ToolResponse::ExecuteCommand(Box::new(cmd))
     }
 
@@ -201,6 +208,7 @@ struct ApplyGradientCommand {
     end: Point,
     /// Original presentation attrs of the target (for undo).
     old_pres: PresentationAttrs,
+    radial: bool,
 
     // -- State filled on first execute --
     /// Whether we created the `<defs>` element (so we can remove it on undo).
@@ -219,6 +227,7 @@ impl ApplyGradientCommand {
             start,
             end,
             old_pres,
+            radial: false,
             created_defs: false,
             defs_id: None,
             gradient_id: None,
@@ -278,16 +287,29 @@ impl Command for ApplyGradientCommand {
             format!("grad_{}", uuid)
         });
 
-        let grad_element = SvgElement::LinearGradient(LinearGradientAttrs {
-            x1: Some(SvgLength::new(self.start.x, LengthUnit::None)),
-            y1: Some(SvgLength::new(self.start.y, LengthUnit::None)),
-            x2: Some(SvgLength::new(self.end.x, LengthUnit::None)),
-            y2: Some(SvgLength::new(self.end.y, LengthUnit::None)),
-            gradient_units: Some(GradientUnits::UserSpaceOnUse),
-            gradient_transform: None,
-            spread_method: None,
-            href: None,
-        });
+        let grad_element = if self.radial {
+            SvgElement::RadialGradient(RadialGradientAttrs {
+                cx: Some(SvgLength::new(self.start.x, LengthUnit::None)),
+                cy: Some(SvgLength::new(self.start.y, LengthUnit::None)),
+                r: Some(SvgLength::new(
+                    self.start.distance(self.end),
+                    LengthUnit::None,
+                )),
+                gradient_units: Some(GradientUnits::UserSpaceOnUse),
+                ..Default::default()
+            })
+        } else {
+            SvgElement::LinearGradient(LinearGradientAttrs {
+                x1: Some(SvgLength::new(self.start.x, LengthUnit::None)),
+                y1: Some(SvgLength::new(self.start.y, LengthUnit::None)),
+                x2: Some(SvgLength::new(self.end.x, LengthUnit::None)),
+                y2: Some(SvgLength::new(self.end.y, LengthUnit::None)),
+                gradient_units: Some(GradientUnits::UserSpaceOnUse),
+                gradient_transform: None,
+                spread_method: None,
+                href: None,
+            })
+        };
 
         let grad_node_id = if let Some(prev_id) = self.gradient_id {
             let mut node = SvgNode::new(prev_id, grad_element);
@@ -390,6 +412,156 @@ fn uuid_simple() -> String {
     // Take the first 8 hex chars of the UUID for brevity.
     let s = id.0.to_string().replace('-', "");
     s[..8.min(s.len())].to_string()
+}
+
+/// The explicitly editable stop list for the selection's fill gradient.
+pub struct GradientStops {
+    pub parent: NodeId,
+    pub stops: Vec<(NodeId, StopAttrs)>,
+    pub selected: usize,
+}
+
+impl crate::EditorEngine {
+    pub fn selected_gradient_stops(&self) -> Option<GradientStops> {
+        let doc = &self.document;
+        let node = doc.get_node(self.selection.primary()?)?;
+        let overrides = sivgo_style::stylesheet_overrides(doc);
+        let mut current = Some(node);
+        let fill = loop {
+            let node = current?;
+            if let Some(fill) = overrides
+                .get(&node.id)
+                .and_then(|style| style.fill.as_ref())
+                .or(node.presentation.fill.as_ref())
+            {
+                break fill;
+            }
+            current = node.parent.and_then(|id| doc.get_node(id));
+        };
+        let Paint::Url(reference) = fill else {
+            return None;
+        };
+        let mut parent = doc.find_by_xml_id(reference.strip_prefix('#')?)?;
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(parent) {
+            let href = match &doc.get_node(parent)?.element {
+                SvgElement::LinearGradient(gradient) => &gradient.href,
+                SvgElement::RadialGradient(gradient) => &gradient.href,
+                _ => return None,
+            };
+            let stops: Vec<_> = doc
+                .children(parent)
+                .iter()
+                .filter_map(|id| {
+                    let SvgElement::Stop(stop) = &doc.get_node(*id)?.element else {
+                        return None;
+                    };
+                    Some((*id, stop.clone()))
+                })
+                .collect();
+            if !stops.is_empty() || href.is_none() {
+                let selected_id = self
+                    .tools
+                    .get::<GradientTool>(crate::ToolId::Gradient)?
+                    .selected_stop;
+                let selected = stops
+                    .iter()
+                    .position(|(id, _)| Some(*id) == selected_id)
+                    .unwrap_or(0);
+                return Some(GradientStops {
+                    parent,
+                    stops,
+                    selected,
+                });
+            }
+            parent = doc.find_by_xml_id(href.as_deref()?.strip_prefix('#')?)?;
+        }
+        None
+    }
+
+    pub fn add_gradient_stop(&mut self) -> bool {
+        let Some(list) = self.selected_gradient_stops() else {
+            return false;
+        };
+        let (index, stop) = match &list.stops[..] {
+            [] => (
+                0,
+                StopAttrs {
+                    offset: 0.0,
+                    ..Default::default()
+                },
+            ),
+            [(id, source)] => {
+                let after = source.offset < 1.0;
+                (
+                    self.document.child_index(*id).unwrap_or(0) + usize::from(after),
+                    StopAttrs {
+                        offset: if after { 1.0 } else { 0.0 },
+                        ..source.clone()
+                    },
+                )
+            }
+            stops => {
+                let i = list.selected.min(stops.len() - 2);
+                let (a, b) = (&stops[i].1, &stops[i + 1].1);
+                let (c, d) = (
+                    a.stop_color.unwrap_or(Color::BLACK),
+                    b.stop_color.unwrap_or(Color::BLACK),
+                );
+                let mid = |x: u8, y: u8| (u16::from(x) + u16::from(y)).div_ceil(2) as u8;
+                (
+                    self.document.child_index(stops[i + 1].0).unwrap(),
+                    StopAttrs {
+                        offset: (a.offset + b.offset) * 0.5,
+                        stop_color: Some(Color::new(
+                            mid(c.r, d.r),
+                            mid(c.g, d.g),
+                            mid(c.b, d.b),
+                            mid(c.a, d.a),
+                        )),
+                        stop_opacity: Some(
+                            (a.stop_opacity.unwrap_or(1.0) + b.stop_opacity.unwrap_or(1.0)) * 0.5,
+                        ),
+                        path: None,
+                    },
+                )
+            }
+        };
+        self.execute(Box::new(crate::AddNodeCommand::new(
+            list.parent,
+            SvgElement::Stop(stop),
+            Default::default(),
+            Some(index),
+        )));
+        let id = self.document.children(list.parent).get(index).copied();
+        if let Some(tool) = self.tools.get_mut::<GradientTool>(crate::ToolId::Gradient) {
+            tool.selected_stop = id;
+        }
+        true
+    }
+
+    pub fn remove_gradient_stop(&mut self) -> bool {
+        let Some(list) = self.selected_gradient_stops() else {
+            return false;
+        };
+        if list.stops.len() <= 2 {
+            return false;
+        }
+        self.execute(Box::new(crate::RemoveNodeCommand::new(
+            list.stops[list.selected].0,
+        )));
+        if let Some(tool) = self.tools.get_mut::<GradientTool>(crate::ToolId::Gradient) {
+            tool.selected_stop = Some(
+                list.stops[if list.selected > 0 {
+                    list.selected - 1
+                } else {
+                    1
+                }]
+                .0,
+            );
+        }
+        true
+    }
 }
 
 #[cfg(test)]

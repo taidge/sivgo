@@ -13,13 +13,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  CARGO_TARGET_DIR: ${{ github.workspace }}/build-cache/target
-  TMP: /tmp
-  TEMP: /tmp
-
-defaults:
-  run:
-    working-directory: taidge/sivgo
 
 jobs:
   build-and-test:
@@ -27,52 +20,30 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Prepare build directories
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            mkdir -p ${{ github.workspace }}/target/verification/sivgo-glory/target ${{ github.workspace }}/target/verification/sivgo-glory/tmp
-            echo "CARGO_HOME=${{ github.workspace }}/target/verification/cargo" >> "$GITHUB_ENV"
-            echo "CARGO_TARGET_DIR=${{ github.workspace }}/target/verification/sivgo-glory/target" >> "$GITHUB_ENV"
-            echo "TMP=${{ github.workspace }}/target/verification/sivgo-glory/tmp" >> "$GITHUB_ENV"
-            echo "TEMP=${{ github.workspace }}/target/verification/sivgo-glory/tmp" >> "$GITHUB_ENV"
-          else
-            echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-          fi
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install Linux window dependencies
         if: runner.os == 'Linux'
-        working-directory: ${{ github.workspace }}
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libudev-dev
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          path: taidge/sivgo
-
-      - name: Configure compiler temporary files
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          p = Path('.cargo/config.toml')
-          p.write_text(p.read_text().replace('${{ github.workspace }}/target/verification/sivgo-glory/tmp', os.environ['TEMP'].replace(chr(92), '/')))
-          PY
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libudev-dev poppler-utils
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
+      - name: Locate Cargo build artifacts
+        id: cargo-paths
+        shell: bash
+        run: python "$GITHUB_WORKSPACE/.github/scripts/cargo-cache-paths.py" >> "$GITHUB_OUTPUT"
+
       - name: Cache cargo registry & build artifacts
         uses: actions/cache@v4
         with:
           path: |
-            ${{ env.CARGO_HOME }}/registry
-            ${{ env.CARGO_HOME }}/git
-            ${{ env.CARGO_TARGET_DIR }}
+            ${{ steps.cargo-paths.outputs.home }}/registry
+            ${{ steps.cargo-paths.outputs.home }}/git
+            ${{ steps.cargo-paths.outputs.target }}
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
@@ -82,6 +53,9 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --locked
+
+      - name: Verify exported PDF page pixels
+        run: cargo test --locked -p sivgo-io offset_pdf_pages_match_reference_pixels_with_poppler -- --ignored
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -104,50 +78,24 @@ jobs:
         os: [windows-latest, macos-latest]
 
     steps:
-      - name: Prepare build directories
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            mkdir -p ${{ github.workspace }}/target/verification/sivgo-glory/target ${{ github.workspace }}/target/verification/sivgo-glory/tmp
-            echo "CARGO_HOME=${{ github.workspace }}/target/verification/cargo" >> "$GITHUB_ENV"
-            echo "CARGO_TARGET_DIR=${{ github.workspace }}/target/verification/sivgo-glory/target" >> "$GITHUB_ENV"
-            echo "TMP=${{ github.workspace }}/target/verification/sivgo-glory/tmp" >> "$GITHUB_ENV"
-            echo "TEMP=${{ github.workspace }}/target/verification/sivgo-glory/tmp" >> "$GITHUB_ENV"
-          else
-            echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-          fi
-
-      - name: Install Linux window dependencies
-        if: runner.os == 'Linux'
-        working-directory: ${{ github.workspace }}
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libudev-dev
-
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          path: taidge/sivgo
-
-      - name: Configure compiler temporary files
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          p = Path('.cargo/config.toml')
-          p.write_text(p.read_text().replace('${{ github.workspace }}/target/verification/sivgo-glory/tmp', os.environ['TEMP'].replace(chr(92), '/')))
-          PY
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Locate Cargo build artifacts
+        id: cargo-paths
+        shell: bash
+        run: python "$GITHUB_WORKSPACE/.github/scripts/cargo-cache-paths.py" >> "$GITHUB_OUTPUT"
 
       - name: Cache cargo registry & build artifacts
         uses: actions/cache@v4
         with:
           path: |
-            ${{ env.CARGO_HOME }}/registry
-            ${{ env.CARGO_HOME }}/git
-            ${{ env.CARGO_TARGET_DIR }}
+            ${{ steps.cargo-paths.outputs.home }}/registry
+            ${{ steps.cargo-paths.outputs.home }}/git
+            ${{ steps.cargo-paths.outputs.target }}
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
@@ -162,39 +110,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Prepare build directories
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            mkdir -p ${{ github.workspace }}/target/verification/sivgo-glory/target ${{ github.workspace }}/target/verification/sivgo-glory/tmp
-            echo "CARGO_HOME=${{ github.workspace }}/target/verification/cargo" >> "$GITHUB_ENV"
-            echo "CARGO_TARGET_DIR=${{ github.workspace }}/target/verification/sivgo-glory/target" >> "$GITHUB_ENV"
-            echo "TMP=${{ github.workspace }}/target/verification/sivgo-glory/tmp" >> "$GITHUB_ENV"
-            echo "TEMP=${{ github.workspace }}/target/verification/sivgo-glory/tmp" >> "$GITHUB_ENV"
-          else
-            echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-          fi
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install Linux window dependencies
         if: runner.os == 'Linux'
-        working-directory: ${{ github.workspace }}
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libudev-dev
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          path: taidge/sivgo
-
-      - name: Configure compiler temporary files
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          p = Path('.cargo/config.toml')
-          p.write_text(p.read_text().replace('${{ github.workspace }}/target/verification/sivgo-glory/tmp', os.environ['TEMP'].replace(chr(92), '/')))
-          PY
 
       - name: Read MSRV from Cargo.toml
         id: msrv
@@ -218,50 +139,29 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Prepare build directories
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            mkdir -p ${{ github.workspace }}/target/verification/sivgo-glory/target ${{ github.workspace }}/target/verification/sivgo-glory/tmp
-            echo "CARGO_HOME=${{ github.workspace }}/target/verification/cargo" >> "$GITHUB_ENV"
-            echo "CARGO_TARGET_DIR=${{ github.workspace }}/target/verification/sivgo-glory/target" >> "$GITHUB_ENV"
-            echo "TMP=${{ github.workspace }}/target/verification/sivgo-glory/tmp" >> "$GITHUB_ENV"
-            echo "TEMP=${{ github.workspace }}/target/verification/sivgo-glory/tmp" >> "$GITHUB_ENV"
-          else
-            echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
-          fi
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install Linux window dependencies
         if: runner.os == 'Linux'
-        working-directory: ${{ github.workspace }}
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libudev-dev
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          path: taidge/sivgo
-
-      - name: Configure compiler temporary files
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          p = Path('.cargo/config.toml')
-          p.write_text(p.read_text().replace('${{ github.workspace }}/target/verification/sivgo-glory/tmp', os.environ['TEMP'].replace(chr(92), '/')))
-          PY
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
+
+      - name: Locate Cargo build artifacts
+        id: cargo-paths
+        working-directory: fuzz
+        shell: bash
+        run: python "$GITHUB_WORKSPACE/.github/scripts/cargo-cache-paths.py" >> "$GITHUB_OUTPUT"
 
       - name: Cache cargo registry & build artifacts
         uses: actions/cache@v4
         with:
           path: |
-            ${{ env.CARGO_HOME }}/registry
-            ${{ env.CARGO_HOME }}/git
-            ${{ env.CARGO_TARGET_DIR }}
+            ${{ steps.cargo-paths.outputs.home }}/registry
+            ${{ steps.cargo-paths.outputs.home }}/git
+            ${{ steps.cargo-paths.outputs.target }}
           key: ${{ runner.os }}-fuzz-${{ hashFiles('fuzz/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-fuzz-

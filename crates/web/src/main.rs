@@ -1,4 +1,4 @@
-﻿//! Sivgo web server entry point.
+//! Sivgo web server entry point.
 //!
 //! Starts a Salvo HTTP server that serves the Sivgo REST API.
 
@@ -13,7 +13,9 @@ async fn main() {
     env_logger::init();
 
     let config = ServerConfig::from_env();
-    let store = Store::new();
+    let database =
+        std::env::var_os("SIVGO_DATABASE_PATH").unwrap_or_else(|| "sivgo.sqlite3".into());
+    let store = Store::open(std::path::Path::new(&database)).expect("open Sivgo SQLite database");
 
     log::info!("Starting Sivgo server on {}", config.bind_addr());
 

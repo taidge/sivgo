@@ -1,354 +1,449 @@
-//! In-memory document store.
-//!
-//! This is a simple, thread-safe store backed by `RwLock<HashMap>`.  It is
-//! intended for development and testing.  A production deployment would
-//! replace this with a Diesel + PostgreSQL backend.
+//! Transactional document, account and sharing storage. Tests use a private
+//! in-memory database with the same SQL code paths as the standalone server.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use serde::Serialize;
 use uuid::Uuid;
 
+use crate::errors::ApiError;
 use crate::models::*;
 
-/// Thread-safe, in-memory store for users, documents, versions, and shares.
-///
-/// All methods that read or write use interior mutability via `RwLock`, so
-/// the store can be shared across async tasks via `Arc` or injected into
-/// Salvo's `Depot`.
-#[derive(Debug, Clone)]
-pub struct Store {
-    users: Arc<RwLock<HashMap<Uuid, User>>>,
-    documents: Arc<RwLock<HashMap<Uuid, Document>>>,
-    versions: Arc<RwLock<HashMap<Uuid, Vec<DocumentVersion>>>>,
-    shares: Arc<RwLock<HashMap<Uuid, Vec<DocumentShare>>>>,
-    /// Maps `(provider, provider user id)` to a local account.
-    ///
-    /// An OAuth login has to be resolved by the provider's own identifier.
-    /// Matching on the email address instead lets anyone who can present a
-    /// token for that address take over the local account, and lets an
-    /// attacker who registers an address first capture the victim's later
-    /// social login.
-    oauth_identities: Arc<RwLock<HashMap<(String, String), Uuid>>>,
+type Result<T> = std::result::Result<T, ApiError>;
+
+#[derive(Clone, Debug)]
+pub struct Store(Arc<Mutex<Connection>>);
+
+#[derive(Serialize)]
+pub struct DocumentSummary {
+    id: Uuid,
+    owner_id: Uuid,
+    title: String,
+    revision: i64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    svg_content: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct VersionSummary {
+    id: Uuid,
+    document_id: Uuid,
+    version: i64,
+    created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    svg_content: Option<String>,
+}
+
+fn user(row: &Row<'_>) -> rusqlite::Result<User> {
+    Ok(User {
+        id: row.get("id")?,
+        email: row.get("email")?,
+        username: row.get("username")?,
+        password_hash: row.get("password_hash")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn document(row: &Row<'_>) -> rusqlite::Result<Document> {
+    Ok(Document {
+        id: row.get("id")?,
+        owner_id: row.get("owner_id")?,
+        title: row.get("title")?,
+        revision: row.get("revision")?,
+        svg_content: row.get("svg_content")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn share(row: &Row<'_>) -> rusqlite::Result<DocumentShare> {
+    Ok(DocumentShare {
+        id: row.get("id")?,
+        document_id: row.get("document_id")?,
+        created_by: row.get("created_by")?,
+        shared_with: row.get("shared_with")?,
+        permission: if row.get("editable")? {
+            SharePermission::Edit
+        } else {
+            SharePermission::View
+        },
+        token: row.get("token")?,
+        created_at: row.get("created_at")?,
+        expires_at: row.get("expires_at")?,
+        revoked_at: row.get("revoked_at")?,
+        last_accessed_at: row.get("last_accessed_at")?,
+    })
+}
+
+fn missing() -> ApiError {
+    ApiError::not_found("Document not found")
 }
 
 impl Store {
-    /// Create an empty store.
-    pub fn new() -> Self {
-        Self {
-            users: Arc::new(RwLock::new(HashMap::new())),
-            documents: Arc::new(RwLock::new(HashMap::new())),
-            versions: Arc::new(RwLock::new(HashMap::new())),
-            shares: Arc::new(RwLock::new(HashMap::new())),
-            oauth_identities: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-
-    // ----- User operations ------------------------------------------------
-
-    /// Insert a new user and return it.
-    pub fn create_user(&self, email: &str, username: &str, password_hash: &str) -> User {
-        let user = User {
-            id: Uuid::new_v4(),
-            email: email.to_owned(),
-            username: username.to_owned(),
-            password_hash: password_hash.to_owned(),
-            created_at: Utc::now(),
-        };
-        crate::lock::write(&self.users).insert(user.id, user.clone());
-        user
-    }
-
-    /// Find the account bound to a provider identity, if any.
-    pub fn find_user_by_oauth_identity(&self, provider: &str, subject: &str) -> Option<User> {
-        let user_id = {
-            let identities = crate::lock::read(&self.oauth_identities);
-            *identities.get(&(provider.to_string(), subject.to_string()))?
-        };
-        self.find_user_by_id(user_id)
-    }
-
-    /// Bind a provider identity to a local account.
-    ///
-    /// Re-binding the same identity to the same account is a no-op; binding it
-    /// to a different account replaces the previous link.
-    pub fn link_oauth_identity(&self, provider: &str, subject: &str, user_id: Uuid) {
-        self.oauth_identities
-            .write()
-            .unwrap()
-            .insert((provider.to_string(), subject.to_string()), user_id);
-    }
-
-    /// Look up a user by email.
-    pub fn find_user_by_email(&self, email: &str) -> Option<User> {
-        self.users
-            .read()
-            .unwrap()
-            .values()
-            .find(|u| u.email == email)
-            .cloned()
-    }
-
-    /// Look up a user by id.
-    pub fn find_user_by_id(&self, id: Uuid) -> Option<User> {
-        crate::lock::read(&self.users).get(&id).cloned()
-    }
-
-    // ----- Document operations --------------------------------------------
-
-    /// Largest number of documents one account may hold.
-    ///
-    /// Everything lives in memory and registration is open, so without a
-    /// ceiling a single account can exhaust the process by looping on create.
     pub const MAX_DOCUMENTS_PER_USER: usize = 500;
-
-    /// Number of version snapshots kept per document.
-    ///
-    /// Each update stores a full copy of the content, so an unbounded history
-    /// grows without limit for as long as a client keeps saving. Older entries
-    /// past this many are dropped.
     pub const MAX_VERSIONS_PER_DOCUMENT: usize = 50;
 
-    /// How many documents `owner_id` currently has.
-    pub fn count_documents(&self, owner_id: Uuid) -> usize {
-        self.documents
-            .read()
-            .unwrap()
-            .values()
-            .filter(|d| d.owner_id == owner_id)
-            .count()
+    pub fn new() -> Self {
+        Self::open(":memory:").expect("initialize private SQLite database")
     }
 
-    /// Whether `owner_id` may create another document.
-    pub fn can_create_document(&self, owner_id: Uuid) -> bool {
-        self.count_documents(owner_id) < Self::MAX_DOCUMENTS_PER_USER
+    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(include_str!("schema.sql"))?;
+        tx.commit()?;
+        Ok(Self(Arc::new(Mutex::new(db))))
     }
 
-    /// Create a new document owned by `owner_id`.
-    pub fn create_document(&self, owner_id: Uuid, title: &str, svg_content: &str) -> Document {
-        let now = Utc::now();
-        let doc = Document {
-            id: Uuid::new_v4(),
-            owner_id,
-            title: title.to_owned(),
-            svg_content: svg_content.to_owned(),
-            created_at: now,
-            updated_at: now,
-        };
-        crate::lock::write(&self.documents).insert(doc.id, doc.clone());
-        doc
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Get a document by id.
-    pub fn get_document(&self, id: Uuid) -> Option<Document> {
-        crate::lock::read(&self.documents).get(&id).cloned()
+    fn insert_user(db: &Connection, email: &str, username: &str, hash: &str) -> Result<User> {
+        db.query_row(
+            "INSERT INTO users VALUES (?1,?2,?3,?4,?5)
+            ON CONFLICT(email) DO NOTHING RETURNING *",
+            params![Uuid::new_v4(), email, username, hash, Utc::now()],
+            user,
+        )
+        .optional()?
+        .ok_or_else(|| ApiError::conflict("Email already registered"))
     }
 
-    /// Update a document.  Only the fields that are `Some` are changed.
+    pub fn create_user(&self, email: &str, username: &str, hash: &str) -> Result<User> {
+        Self::insert_user(&self.connection(), email, username, hash)
+    }
+
+    pub fn find_user_by_email(&self, email: &str) -> Result<Option<User>> {
+        Ok(self
+            .connection()
+            .query_row("SELECT * FROM users WHERE email=?1", [email], user)
+            .optional()?)
+    }
+
+    fn oauth_user(
+        db: &Connection,
+        provider: &str,
+        subject: &str,
+    ) -> rusqlite::Result<Option<User>> {
+        db.query_row(
+            "SELECT users.* FROM users JOIN oauth_identities ON users.id=user_id
+            WHERE provider=?1 AND subject=?2",
+            [provider, subject],
+            user,
+        )
+        .optional()
+    }
+
+    pub fn find_user_by_oauth_identity(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<User>> {
+        Ok(Self::oauth_user(&self.connection(), provider, subject)?)
+    }
+
+    pub fn get_or_create_oauth_user(
+        &self,
+        provider: &str,
+        subject: &str,
+        email: &str,
+        name: &str,
+        hash: &str,
+    ) -> Result<User> {
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(existing) = Self::oauth_user(&tx, provider, subject)? {
+            return Ok(existing);
+        }
+        let new = Self::insert_user(&tx, email, name, hash)?;
+        tx.execute(
+            "INSERT INTO oauth_identities VALUES (?1,?2,?3)",
+            params![provider, subject, new.id],
+        )?;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    pub fn create_document(&self, owner: Uuid, title: &str, content: &str) -> Result<Document> {
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM documents WHERE owner_id=?1",
+            [owner],
+            |r| r.get(0),
+        )?;
+        if count >= Self::MAX_DOCUMENTS_PER_USER as i64 {
+            return Err(ApiError::bad_request("Document limit reached"));
+        }
+        let doc = tx.query_row(
+            "INSERT INTO documents (id,owner_id,title,revision,svg_content,created_at,updated_at)
+            VALUES (?1,?2,?3,1,?4,?5,?5) RETURNING *",
+            params![Uuid::new_v4(), owner, title, content, Utc::now()],
+            document,
+        )?;
+        Self::snapshot(&tx, &doc)?;
+        tx.commit()?;
+        Ok(doc)
+    }
+
+    fn snapshot(db: &Connection, doc: &Document) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO versions VALUES (?1,?2,?3,?4,?5)",
+            params![
+                Uuid::new_v4(),
+                doc.id,
+                doc.revision,
+                doc.svg_content,
+                doc.updated_at
+            ],
+        )?;
+        db.execute(
+            "DELETE FROM versions WHERE document_id=?1 AND version NOT IN
+            (SELECT version FROM versions WHERE document_id=?1 ORDER BY version DESC LIMIT ?2)",
+            params![doc.id, Self::MAX_VERSIONS_PER_DOCUMENT as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_document(&self, id: Uuid, actor: Uuid) -> Result<Option<Document>> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT * FROM documents WHERE id=?1 AND
+                 (owner_id=?2 OR EXISTS (SELECT 1 FROM shares WHERE document_id=?1 AND shared_with=?2
+                  AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)))",
+                params![id, actor, Utc::now()],
+                document,
+            )
+            .optional()?)
+    }
+
+    pub fn owns(&self, id: Uuid, actor: Uuid) -> Result<bool> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE id=?1 AND owner_id=?2)",
+            params![id, actor],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn update_document(
         &self,
         id: Uuid,
-        title: Option<&str>,
-        svg_content: Option<&str>,
-    ) -> Option<Document> {
-        let mut docs = crate::lock::write(&self.documents);
-        let doc = docs.get_mut(&id)?;
-        if let Some(t) = title {
-            doc.title = t.to_owned();
+        actor: Uuid,
+        update: &UpdateDocumentRequest,
+    ) -> Result<Document> {
+        // An immediate transaction also serializes independent server processes.
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision: i64 = tx
+            .query_row(
+                "SELECT revision FROM documents WHERE id=?1 AND
+            (owner_id=?2 OR EXISTS(SELECT 1 FROM shares WHERE document_id=?1 AND shared_with=?2
+            AND editable AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)))",
+                params![id, actor, Utc::now()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(missing)?;
+        let base = update.base_revision.ok_or_else(|| ApiError {
+            status: 428,
+            error: "base_revision is required; fetch the document before saving".into(),
+        })?;
+        if base != revision {
+            return Err(ApiError::conflict(format!(
+                "Document has revision {revision}; reload before saving"
+            )));
         }
-        if let Some(c) = svg_content {
-            doc.svg_content = c.to_owned();
+        let doc = tx.query_row(
+            "UPDATE documents SET title=coalesce(?2,title), svg_content=coalesce(?3,svg_content),
+            revision=revision+1, updated_at=?4 WHERE id=?1 RETURNING *",
+            params![id, update.title, update.svg_content, Utc::now()],
+            document,
+        )?;
+        Self::snapshot(&tx, &doc)?;
+        tx.commit()?;
+        Ok(doc)
+    }
+
+    pub fn delete_document(&self, id: Uuid, owner: Uuid) -> Result<()> {
+        if self.connection().execute(
+            "DELETE FROM documents WHERE id=?1 AND owner_id=?2",
+            params![id, owner],
+        )? == 0
+        {
+            return Err(missing());
         }
-        doc.updated_at = Utc::now();
-        Some(doc.clone())
+        Ok(())
     }
 
-    /// Delete a document along with its versions and shares.
-    ///
-    /// Returns `true` if it existed. Without the cascade, a deleted document's
-    /// snapshots stayed in memory for the life of the process and its share
-    /// tokens kept resolving far enough to be touched on every lookup.
-    pub fn delete_document(&self, id: Uuid) -> bool {
-        let existed = crate::lock::write(&self.documents).remove(&id).is_some();
-        if existed {
-            crate::lock::write(&self.versions).remove(&id);
-            crate::lock::write(&self.shares).remove(&id);
+    pub fn list_documents(
+        &self,
+        owner: Uuid,
+        limit: u32,
+        offset: u32,
+        full: bool,
+    ) -> Result<Vec<DocumentSummary>> {
+        let db = self.connection();
+        let mut stmt = db.prepare(
+            "SELECT id, owner_id, title, revision, created_at, updated_at,
+                    CASE WHEN ?4 THEN svg_content END FROM documents
+             WHERE owner_id=?1 ORDER BY created_at, id LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![owner, limit, offset, full], |r| {
+            Ok(DocumentSummary {
+                id: r.get(0)?,
+                owner_id: r.get(1)?,
+                title: r.get(2)?,
+                revision: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+                svg_content: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn list_versions(
+        &self,
+        id: Uuid,
+        owner: Uuid,
+        limit: u32,
+        offset: u32,
+        full: bool,
+    ) -> Result<Vec<VersionSummary>> {
+        if !self.owns(id, owner)? {
+            return Err(missing());
         }
-        existed
+        let db = self.connection();
+        let mut stmt = db.prepare(
+            "SELECT id, document_id, version, created_at, CASE WHEN ?4 THEN svg_content END
+            FROM versions WHERE document_id=?1 ORDER BY version LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![id, limit, offset, full], |r| {
+            Ok(VersionSummary {
+                id: r.get(0)?,
+                document_id: r.get(1)?,
+                version: r.get(2)?,
+                created_at: r.get(3)?,
+                svg_content: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// List all documents owned by a specific user.
-    pub fn list_documents(&self, owner_id: Uuid) -> Vec<Document> {
-        self.documents
-            .read()
-            .unwrap()
-            .values()
-            .filter(|d| d.owner_id == owner_id)
-            .cloned()
-            .collect()
+    pub fn get_version(&self, id: Uuid, owner: Uuid, version: i64) -> Result<DocumentVersion> {
+        self.connection()
+            .query_row(
+                "SELECT v.* FROM versions v JOIN documents d ON d.id=v.document_id
+            WHERE d.id=?1 AND d.owner_id=?2 AND v.version=?3",
+                params![id, owner, version],
+                |r| {
+                    Ok(DocumentVersion {
+                        id: r.get("id")?,
+                        document_id: r.get("document_id")?,
+                        version: r.get("version")?,
+                        svg_content: r.get("svg_content")?,
+                        created_at: r.get("created_at")?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::not_found("Version not found"))
     }
 
-    // ----- Version operations ---------------------------------------------
-
-    /// Save a version snapshot for a document.
-    pub fn save_version(&self, document_id: Uuid, svg_content: &str) -> DocumentVersion {
-        let mut versions = crate::lock::write(&self.versions);
-        let list = versions.entry(document_id).or_default();
-        // Version numbers keep counting up even after old entries are dropped,
-        // so they stay unique and ordered for the lifetime of the document.
-        let next_ver = list.last().map(|v| v.version + 1).unwrap_or(1);
-        let version = DocumentVersion {
-            id: Uuid::new_v4(),
-            document_id,
-            version: next_ver,
-            svg_content: svg_content.to_owned(),
-            created_at: Utc::now(),
-        };
-        list.push(version.clone());
-        if list.len() > Self::MAX_VERSIONS_PER_DOCUMENT {
-            let excess = list.len() - Self::MAX_VERSIONS_PER_DOCUMENT;
-            list.drain(..excess);
-        }
-        version
-    }
-
-    /// Get all versions for a document, ordered by version number.
-    pub fn get_versions(&self, document_id: Uuid) -> Vec<DocumentVersion> {
-        self.versions
-            .read()
-            .unwrap()
-            .get(&document_id)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    // ----- Share operations -----------------------------------------------
-
-    /// Create a share record for a document.
     pub fn create_share(
         &self,
-        document_id: Uuid,
-        created_by: Uuid,
-        shared_with: Option<Uuid>,
+        id: Uuid,
+        owner: Uuid,
+        target: Option<Uuid>,
         permission: SharePermission,
-        expires_at: Option<chrono::DateTime<Utc>>,
-    ) -> DocumentShare {
-        let token = Uuid::new_v4().to_string();
-        let share = DocumentShare {
-            id: Uuid::new_v4(),
-            document_id,
-            created_by,
-            shared_with,
-            permission,
-            token,
-            created_at: Utc::now(),
-            expires_at,
-            revoked_at: None,
-            last_accessed_at: None,
-        };
-        let mut shares = crate::lock::write(&self.shares);
-        shares.entry(document_id).or_default().push(share.clone());
-        share
-    }
-
-    /// Get all shares for a document.
-    pub fn get_shares(&self, document_id: Uuid) -> Vec<DocumentShare> {
-        self.shares
-            .read()
-            .unwrap()
-            .get(&document_id)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Find an active share by its unique token string and record access time.
-    pub fn find_active_share_by_token(&self, token: &str) -> Option<DocumentShare> {
-        let now = Utc::now();
-        let mut shares = crate::lock::write(&self.shares);
-        for share in shares.values_mut().flatten() {
-            if share.token != token || !share.is_active_at(now) {
-                continue;
+        expiry: Option<DateTime<Utc>>,
+    ) -> Result<DocumentShare> {
+        if target.is_none() && permission == SharePermission::Edit {
+            return Err(ApiError::bad_request("Edit shares require a recipient"));
+        }
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(target) = target {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)",
+                [target],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(ApiError::bad_request("Unknown share recipient"));
             }
-            share.last_accessed_at = Some(now);
-            return Some(share.clone());
         }
-        None
+        let result = tx.query_row(
+            "INSERT INTO shares (id, document_id, created_by, shared_with, editable, token, created_at, expires_at)
+             SELECT ?1, id, owner_id, ?4, ?5, ?6, ?7, ?8 FROM documents WHERE id=?2 AND owner_id=?3
+             RETURNING *",
+            params![Uuid::new_v4(), id, owner, target, permission == SharePermission::Edit,
+                    Uuid::new_v4().to_string(), Utc::now(), expiry],
+            share,
+        ).optional()?.ok_or_else(missing)?;
+        tx.commit()?;
+        Ok(result)
     }
 
-    /// Revoke a share without deleting its audit record.
-    pub fn revoke_share(&self, document_id: Uuid, share_id: Uuid) -> Option<DocumentShare> {
-        let mut shares = crate::lock::write(&self.shares);
-        let doc_shares = shares.get_mut(&document_id)?;
-        let share = doc_shares.iter_mut().find(|share| share.id == share_id)?;
-        if share.revoked_at.is_none() {
-            share.revoked_at = Some(Utc::now());
-        }
-        Some(share.clone())
+    pub fn get_shares(&self, id: Uuid) -> Result<Vec<DocumentShare>> {
+        let db = self.connection();
+        let mut stmt =
+            db.prepare("SELECT * FROM shares WHERE document_id=?1 ORDER BY created_at,id")?;
+        let rows = stmt.query_map([id], share)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-}
 
-impl DocumentShare {
-    fn is_active_at(&self, now: chrono::DateTime<Utc>) -> bool {
-        self.revoked_at.is_none() && self.expires_at.is_none_or(|expires_at| expires_at > now)
+    pub fn resolve_share(
+        &self,
+        token: &str,
+        actor: Option<Uuid>,
+    ) -> Result<(DocumentShare, Document)> {
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let share = tx
+            .query_row(
+                "UPDATE shares SET last_accessed_at=?1
+             WHERE token=?2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?1)
+             AND (shared_with IS NULL OR shared_with=?3) RETURNING *",
+                params![Utc::now(), token, actor],
+                share,
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::not_found("Share not found"))?;
+        let doc = tx.query_row(
+            "SELECT * FROM documents WHERE id=?1",
+            [share.document_id],
+            document,
+        )?;
+        tx.commit()?;
+        Ok((share, doc))
+    }
+
+    pub fn revoke_share(&self, id: Uuid, share_id: Uuid, owner: Uuid) -> Result<DocumentShare> {
+        self.connection()
+            .query_row(
+                "UPDATE shares SET revoked_at=coalesce(revoked_at,?1)
+            WHERE id=?2 AND document_id=?3 AND created_by=?4 RETURNING *",
+                params![Utc::now(), share_id, id, owner],
+                share,
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::not_found("Share not found"))
     }
 }
 
 impl Default for Store {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::Duration;
-
-    #[test]
-    fn active_share_resolves_and_records_access() {
-        let store = Store::new();
-        let doc_id = Uuid::new_v4();
-        let owner_id = Uuid::new_v4();
-        let share = store.create_share(
-            doc_id,
-            owner_id,
-            None,
-            SharePermission::View,
-            Some(Utc::now() + Duration::minutes(5)),
-        );
-
-        let resolved = store.find_active_share_by_token(&share.token).unwrap();
-
-        assert_eq!(resolved.id, share.id);
-        assert_eq!(resolved.created_by, owner_id);
-        assert!(resolved.last_accessed_at.is_some());
-    }
-
-    #[test]
-    fn expired_share_does_not_resolve() {
-        let store = Store::new();
-        let share = store.create_share(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            None,
-            SharePermission::View,
-            Some(Utc::now() - Duration::seconds(1)),
-        );
-
-        assert!(store.find_active_share_by_token(&share.token).is_none());
-    }
-
-    #[test]
-    fn revoked_share_does_not_resolve_but_stays_listed() {
-        let store = Store::new();
-        let doc_id = Uuid::new_v4();
-        let share = store.create_share(doc_id, Uuid::new_v4(), None, SharePermission::View, None);
-
-        let revoked = store.revoke_share(doc_id, share.id).unwrap();
-
-        assert!(revoked.revoked_at.is_some());
-        assert!(store.find_active_share_by_token(&share.token).is_none());
-        assert_eq!(store.get_shares(doc_id).len(), 1);
     }
 }

@@ -1,9 +1,7 @@
 //! Shared owner-scoped controls for the editor's semantic panels.
 use glory::prelude::*;
 
-pub(crate) fn editor_theme() -> sapid::Theme {
-    sapid::Theme::dark()
-}
+pub(crate) use crate::appearance::editor_theme;
 
 fn field_row(scope: &Scope, label: &str) -> Result<Scope> {
     let row = panel(scope, "compact-field", "")?;

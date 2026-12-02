@@ -24,16 +24,15 @@ use sivgo_core::{
 };
 use sivgo_desktop::clipboard::{
     copy_image as copy_image_to_stub_clipboard, copy_svg as copy_svg_to_stub_clipboard,
-    copy_text as copy_text_to_stub_clipboard, paste_image as paste_image_from_stub_clipboard,
-    paste_svg as paste_svg_from_stub_clipboard, paste_text as paste_text_from_stub_clipboard,
-    ClipboardManager, ClipboardPayload, ClipboardSnapshot,
+    paste_image as paste_image_from_stub_clipboard, paste_svg as paste_svg_from_stub_clipboard,
+    paste_text as paste_text_from_stub_clipboard, ClipboardManager, ClipboardPayload,
+    ClipboardSnapshot,
 };
 use sivgo_dom::{
     Align, BlendMode, Color, ImageAttrs, LengthUnit, LineCap, LineJoin, MeetOrSlice, NodeId, Paint,
     PresentationAttrs, PreserveAspectRatio, SvgElement, SvgLength, TextAttrs, ViewBox,
 };
 use sivgo_math::{Point, Rect};
-use sivgo_render::{DocumentRenderer, TinySkiaBackend};
 use sivgo_ui::doc_properties::DocPropertiesAction;
 use sivgo_ui::preferences_dialog::PreferencesAction;
 use sivgo_ui::{
@@ -65,6 +64,7 @@ use glory::style::{Edges, Length as UiLength, Overflow, Position, Style as UiSty
 use glory::ui::events::{focus_within, resize};
 use glory::ui::{col, each, image, row, text, view, widget, Widget};
 use glory::{Cage, Scope};
+use sivgo_ui::appearance::{editor_theme, EditorAppearance};
 use sivgo_ui::icons::EditorIcon;
 use sivgo_ui::Callback;
 mod agent_panel;
@@ -72,6 +72,7 @@ mod canvas_assets;
 mod file_session;
 mod menu;
 mod native_host;
+mod page_export;
 mod recovery;
 mod state;
 use menu::editor_menu;
@@ -102,6 +103,7 @@ struct AppState {
     layout_settings: Signal<LayoutSettings>,
     inspector_resize_drag: Signal<Option<InspectorResizeDrag>>,
     window_size: Signal<(f64, f64)>,
+    system_light: Cage<bool>,
     align_relative_to: Signal<String>,
     transform_lock_aspect: Signal<bool>,
     transform_percent_mode: Signal<bool>,
@@ -161,6 +163,7 @@ impl AppState {
             layout_settings: Signal::new(scope, loaded.layout),
             inspector_resize_drag: Signal::new(scope, None),
             window_size: Signal::new(scope, desktop.logical_size()),
+            system_light: scope.cage(false),
             align_relative_to: Signal::new(scope, "Selection".to_owned()),
             transform_lock_aspect: Signal::new(scope, true),
             transform_percent_mode: Signal::new(scope, false),
@@ -186,6 +189,26 @@ impl AppState {
     fn action(self, action: &str) {
         if self.files.action(self, action) {
             return;
+        }
+        if action == "object.ungroup" {
+            let engine = self.engine.peek();
+            if let Some(id) = engine
+                .selection
+                .primary()
+                .filter(|_| engine.selection.len() == 1)
+            {
+                if engine
+                    .document
+                    .get_node(id)
+                    .is_some_and(|node| node.element.is_group())
+                    && !sivgo_core::UngroupCommand::can_ungroup(&engine.document, id)
+                {
+                    self.canvas_tool_feedback.set(Some(
+                        "Group retained to preserve its compositing effects or conditional rendering.",
+                    ));
+                    return;
+                }
+            }
         }
         handle_editor_action(
             action,
@@ -289,7 +312,7 @@ fn action_button(
     state: AppState,
 ) -> sapid::ActionIcon {
     sapid::action_icon(label)
-        .theme(sapid::Theme::dark())
+        .theme(editor_theme())
         .size(sapid::Size::ExtraSmall)
         .icon(icon.widget())
         .enabled(state.render_version.map(move |_| match action {
@@ -331,13 +354,13 @@ fn inspector(state: AppState) -> impl Widget {
                     .fill(widget(move |scope| {
                         for (label, panel) in panels {
                             sapid::button()
-                                .theme(sapid::Theme::dark())
+                                .theme(editor_theme())
                                 .size(sapid::Size::ExtraSmall)
                                 .label(label)
                                 .name(format!("Show {label} panel"))
                                 .variant(sapid::ButtonVariant::Secondary)
                                 .style(state.inspector_panel.map(move |active| {
-                                    let theme = sapid::Theme::dark();
+                                    let theme = editor_theme();
                                     UiStyle {
                                         background: Some(if *active == panel {
                                             theme.accent_soft
@@ -440,23 +463,39 @@ fn refresh_canvas_bounds(scope: &Scope, state: AppState) {
     }
 }
 
+fn canvas_bitmap(scope: &Scope, state: AppState) -> Cage<String> {
+    let bitmap = scope.cage(String::new());
+    let previous = std::cell::Cell::new(None);
+    scope.effect(move || {
+        let _ = *state.render_version.read();
+        let engine = state.engine.peek();
+        let key = (engine.document.revision(), engine.viewport.display_mode);
+        if previous.replace(Some(key)) == Some(key) {
+            return;
+        }
+        let (width, height) = engine.document_size();
+        let scale = (4096.0 / width.max(height).max(1.0)).min(1.0);
+        let w = (width * scale).round().clamp(1.0, 4096.0) as u32;
+        let h = (height * scale).round().clamp(1.0, 4096.0) as u32;
+        let source = sivgo_ui::render_to_data_uri(&engine, w, h);
+        bitmap.revise(|current| *current = source);
+    });
+    bitmap
+}
+
 fn canvas(state: AppState) -> impl Widget {
     widget(move |scope| {
         let weak = scope.downgrade();
-        let bitmap = state.render_version.map(move |_| {
-            let engine = state.engine.peek();
-            let (w, h) = document_pixel_size(&engine);
-            sivgo_ui::render_to_data_uri(&engine, w.min(4096), h.min(4096))
-        });
+        let bitmap = canvas_bitmap(scope, state);
         let geometry = state.render_version.map(move |_| {
             let engine = state.engine.peek();
-            let (w, h) = document_pixel_size(&engine);
+            let (w, h) = engine.document_size();
             UiStyle::new()
                 .position(Position::Absolute)
                 .left(UiLength::Px(engine.viewport.pan.x))
                 .top(UiLength::Px(engine.viewport.pan.y))
-                .width(UiLength::Px(w as f64 * engine.viewport.zoom))
-                .height(UiLength::Px(h as f64 * engine.viewport.zoom))
+                .width(UiLength::Px(w * engine.viewport.zoom))
+                .height(UiLength::Px(h * engine.viewport.zoom))
         });
         view()
             .name("SVG canvas")
@@ -490,13 +529,42 @@ fn canvas(state: AppState) -> impl Widget {
 
 fn editor_app(state: AppState) -> impl Widget {
     widget(move |scope| {
+        let appearance = scope.bond(move || {
+            let settings = state.preferences_state.read();
+            vec![EditorAppearance::resolve(
+                &settings.theme,
+                &settings.icon_size,
+                state.system_light.get(),
+            )]
+        });
+        each(appearance)
+            .key(|appearance| *appearance)
+            .seed(move |appearance| {
+                appearance.activate();
+                editor_shell(state)
+            })
+            .show_in(scope)
+    })
+}
+
+fn editor_shell(state: AppState) -> impl Widget {
+    widget(move |scope| {
         let height = state.window_size.map(|size| {
-            column_style()
-                .height(UiLength::Px(size.1))
-                .width(UiLength::Percent(100.0))
+            let theme = editor_theme();
+            UiStyle {
+                background: Some(theme.canvas),
+                color: Some(theme.foreground),
+                ..column_style()
+                    .height(UiLength::Px(size.1))
+                    .width(UiLength::Percent(100.0))
+            }
         });
         col()
-            .class("sivgo-glory")
+            .class(if EditorAppearance::current().light {
+                "sivgo-glory light"
+            } else {
+                "sivgo-glory"
+            })
             .style(height)
             .on(focus_within, move |event| {
                 if matches!(event, UiEvent::FocusWithin { focused: false, .. }) {
@@ -528,8 +596,8 @@ fn editor_app(state: AppState) -> impl Widget {
                         glory::ui::input()
                             .name("Zoom percent")
                             .style(UiStyle {
-                                color: Some(sapid::Theme::dark().foreground),
-                                background: Some(sapid::Theme::dark().surface),
+                                color: Some(editor_theme().foreground),
+                                background: Some(editor_theme().surface),
                                 ..UiStyle::new()
                                     .width(UiLength::Px(72.0))
                                     .height(UiLength::Px(26.0))
@@ -580,7 +648,7 @@ fn editor_app(state: AppState) -> impl Widget {
                     }))
                     .fill(
                         sapid::button()
-                            .theme(sapid::Theme::dark())
+                            .theme(editor_theme())
                             .size(sapid::Size::ExtraSmall)
                             .label("AI Agent")
                             .variant(sapid::ButtonVariant::Secondary)
@@ -588,7 +656,7 @@ fn editor_app(state: AppState) -> impl Widget {
                             .style(state.inspector_panel.map(|panel| {
                                 UiStyle {
                                     background: (*panel == InspectorPanel::Agent)
-                                        .then(|| sapid::Theme::dark().accent_soft),
+                                        .then(|| editor_theme().accent_soft),
                                     ..UiStyle::default()
                                 }
                             }))
@@ -722,6 +790,14 @@ const HOST_CSS: &str = r#"
 .sapid-menu-item:disabled { color: #777d89 !important; }
 .sapid-menu-separator { flex-shrink: 0; }
 .editor-menu-shortcut { margin-left: 20px; text-align: right; }
+.sivgo-glory.light { --bg-0:#fff; --bg-1:#fafbfc; --bg-2:#f1f3f6; --bg-3:#e2e6eb; --panel-bg:#fafbfc; --panel-border:#c2cad5; --ink-0:#16202d; --ink-1:#334358; --ink-2:#546274; --ink-3:#626e7e; --accent:#195eb0; --accent-soft:#e0edff; }
+.sivgo-glory.light .inspector-tabs, .sivgo-glory.light .glory-menu-bar { background:#f1f3f6; border-color:#c2cad5; }
+.sivgo-glory.light .glory-menu-bar .sapid-menu-trigger:hover, .sivgo-glory.light .glory-menu-bar .sapid-menu-trigger[aria-expanded="true"] { background:#dce9f8 !important; color:#16202d !important; }
+.sivgo-glory.light .agent-title, .sivgo-glory.light .agent-muted { color:#334358; }
+.sivgo-glory.light .agent-card { background:#f1f3f6; border-color:#c2cad5; }
+.sivgo-glory.light .agent-user { background:#e3efff; border-color:#a9c4e4; }
+.sivgo-glory.light .agent-section { color:#195eb0; }
+.sivgo-glory.light .recovery-warning { color:#814600; }
 "#;
 const AGENT_CSS: &str = "
 .agent-title { font-size: 15px; font-weight: 600; color: #f1f1f4; }
@@ -1097,6 +1173,12 @@ fn cancel_canvas_input(state: AppState) {
 }
 
 fn handle_native_input(state: AppState, input: NativeInput) -> bool {
+    if let NativeInput::SystemTheme(light) = input {
+        if state.system_light.get_untracked() != light {
+            state.system_light.revise(|current| *current = light);
+        }
+        return false;
+    }
     if matches!(input, NativeInput::BackgroundReady) {
         return state.agent.poll(state);
     }

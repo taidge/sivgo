@@ -99,8 +99,8 @@ impl LivePathEffect for SketchLpe {
                 let first = displace(sp.points[0], effective_disp, &mut rng);
                 result.move_to(first);
 
-                for i in 1..sp.points.len() {
-                    result.line_to(displace(sp.points[i], effective_disp, &mut rng));
+                for &point in sp.points.iter().skip(1) {
+                    result.line_to(displace(point, effective_disp, &mut rng));
                 }
 
                 if sp.closed {

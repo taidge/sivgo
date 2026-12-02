@@ -432,3 +432,228 @@ fn saving_midway_through_a_history_moves_the_save_point() {
         "undoing past a save is an unsaved change"
     );
 }
+
+fn editor_for(svg: &str) -> EditorEngine {
+    let mut engine = EditorEngine::new(200.0, 200.0);
+    engine.document = sivgo_dom::parse_svg(svg).unwrap();
+    engine
+}
+
+#[test]
+fn object_drop_redo_restores_the_same_paint_order() {
+    let mut engine = editor_for(r#"<svg><rect id="a"/><rect id="b"/><rect id="c"/></svg>"#);
+    let root = engine.document.root().unwrap();
+    let [a, b, c] = <[NodeId; 3]>::try_from(engine.document.children(root)).unwrap();
+    for (from, to, moved) in [(a, c, [b, c, a]), (c, a, [a, c, b])] {
+        assert!(engine.reparent_node_for_object_drop(from, to));
+        for _ in 0..2 {
+            assert_eq!(engine.document.children(root), moved);
+            engine.undo();
+            assert_eq!(engine.document.children(root), [a, b, c]);
+            engine.redo();
+        }
+        engine.undo();
+    }
+}
+
+#[test]
+fn ungroup_preserves_appearance_and_undo_restores_group() {
+    let mut engine = editor_for(
+        r#"<svg><g id="group" transform="translate(100 0)" fill="red"><rect id="rect" transform="scale(2)" width="10" height="10"/></g></svg>"#,
+    );
+    let group = engine.document.find_by_xml_id("group").unwrap();
+    let rect = engine.document.find_by_xml_id("rect").unwrap();
+    let before = sivgo_dom::serialize_svg(&engine.document);
+    engine.selection.select(group);
+    engine.ungroup_selected();
+    for _ in 0..2 {
+        let node = engine.document.get_node(rect).unwrap();
+        assert_eq!(node.parent, engine.document.root());
+        let pos = node.presentation.transform.unwrap() * sivgo_math::Point::new(5.0, 0.0);
+        assert_eq!(pos.x, 110.0);
+        assert!(
+            matches!(&node.presentation.fill, Some(sivgo_dom::Paint::Color(c)) if c.r == 255 && c.g == 0)
+        );
+        engine.undo();
+        assert_eq!(sivgo_dom::serialize_svg(&engine.document), before);
+        engine.redo();
+    }
+}
+
+#[test]
+fn ungroup_retains_composite_effects_on_overlapping_children() {
+    let mut engine = editor_for(
+        r#"<svg><g id="g" opacity=".5"><rect width="20" height="20"/><rect x="1" width="20" height="20"/></g></svg>"#,
+    );
+    let group = engine.document.find_by_xml_id("g").unwrap();
+    engine.selection.select(group);
+    let before = sivgo_dom::serialize_svg(&engine.document);
+    engine.ungroup_selected();
+    assert_eq!(sivgo_dom::serialize_svg(&engine.document), before);
+    assert!(!engine.history.can_undo());
+}
+
+#[test]
+fn convert_to_path_resolves_absolute_percentage_and_font_relative_lengths() {
+    let mut engine = editor_for(
+        r#"<svg width="400" height="200" viewBox="0 0 200 100"><g font-size="12"><rect id="r" x="25%" y="1em" width="1in" height="25.4mm"/></g></svg>"#,
+    );
+    let rect = engine.document.find_by_xml_id("r").unwrap();
+    engine.selection.select(rect);
+    engine.object_to_path_selected();
+    let SvgElement::Path(path) = &engine.document.get_node(rect).unwrap().element else {
+        panic!("expected path");
+    };
+    let b = path.d.bounding_box();
+    for (actual, expected) in [
+        (b.x0, 50.),
+        (b.y0, 12.),
+        (b.width(), 96.),
+        (b.height(), 96.),
+    ] {
+        assert!((actual - expected).abs() < 1e-8);
+    }
+    engine.undo();
+    assert!(matches!(
+        engine.document.get_node(rect).unwrap().element,
+        SvgElement::Rect(_)
+    ));
+}
+
+#[test]
+fn local_text_and_filter_history_preserves_unrelated_nodes() {
+    let mut engine = editor_for(r#"<svg><text id="t">hello</text><rect id="r"/></svg>"#);
+    let text = engine.document.find_by_xml_id("t").unwrap();
+    let rect = engine.document.find_by_xml_id("r").unwrap();
+    engine.selection.select(text);
+    engine.set_selected_text_line_height(1.75);
+    engine.selection.select(rect);
+    engine
+        .add_filter_primitive_to_selected("gaussian_blur")
+        .unwrap();
+    let extra = engine
+        .document
+        .add_node(SvgElement::Rect(RectAttrs::default()));
+    engine
+        .document
+        .append_child(engine.document.root().unwrap(), extra);
+    for _ in 0..2 {
+        engine.undo();
+        assert!(engine.selected_filter_primitives().is_empty());
+        engine.undo();
+        assert!(!engine
+            .document
+            .get_node(text)
+            .unwrap()
+            .attributes
+            .contains_key("line-height"));
+        engine.redo();
+        engine.redo();
+        assert_eq!(engine.selected_filter_primitives().len(), 1);
+        assert!(engine.document.get_node(extra).is_some());
+    }
+}
+
+#[test]
+fn editing_nested_mixed_text_keeps_the_style_of_the_changed_run() {
+    let mut engine = editor_for(
+        r#"<svg><text id="text">A<tspan fill="red">甲<tspan>C</tspan>乙</tspan>Z</text></svg>"#,
+    );
+    engine
+        .selection
+        .select(engine.document.find_by_xml_id("text").unwrap());
+    let original = sivgo_dom::serialize_svg(&engine.document);
+    assert_eq!(engine.selected_text_state().unwrap().content, "A甲C乙Z");
+    assert!(engine.set_selected_text_content("A甲加长乙Z".into()));
+    let after = sivgo_dom::serialize_svg(&engine.document);
+    assert!(after.contains("甲<tspan>加长</tspan>乙"));
+    assert_eq!(engine.selected_plain_text().as_deref(), Some("A甲加长乙Z"));
+    engine.undo();
+    assert_eq!(sivgo_dom::serialize_svg(&engine.document), original);
+    engine.redo();
+    assert_eq!(sivgo_dom::serialize_svg(&engine.document), after);
+}
+
+#[test]
+fn duplicate_mixed_text_keeps_spans_and_their_ids_on_redo() {
+    let mut engine = editor_for(
+        r#"<svg><text id="word">A<tspan id="accent" fill="red">B</tspan>C</text></svg>"#,
+    );
+    let original = engine.document.find_by_xml_id("word").unwrap();
+    engine.selection.select(original);
+    engine.duplicate_selected();
+    let copy = engine.document.find_by_xml_id("word-copy").unwrap();
+    let span = engine.document.find_by_xml_id("accent-copy").unwrap();
+    engine.selection.select(copy);
+    assert_eq!(engine.selected_text_state().unwrap().content, "ABC");
+    engine.selection.select(span);
+    engine.set_selected_text_content("改".into());
+    engine.undo();
+    engine.undo();
+    assert!(engine.document.get_node(copy).is_none());
+    engine.redo();
+    engine.redo();
+    engine.selection.select(copy);
+    assert_eq!(engine.selected_text_state().unwrap().content, "A改C");
+    engine.selection.select(original);
+    assert_eq!(engine.selected_text_state().unwrap().content, "ABC");
+}
+
+#[test]
+fn importing_conflicting_resources_keeps_local_use_pointing_to_the_imported_shape() {
+    let mut engine = editor_for(r#"<svg><rect id="shape" width="1" height="1"/></svg>"#);
+    let source = sivgo_dom::parse_svg(r##"<svg><defs><rect id="shape" width="20" height="20"/></defs><use id="clone" href="#shape"/></svg>"##).unwrap();
+    engine.import_document(&source);
+    let imported = engine.document.find_by_xml_id("shape-copy").unwrap();
+    let clone = engine.document.find_by_xml_id("clone").unwrap();
+    let SvgElement::Use(a) = &engine.document.get_node(clone).unwrap().element else {
+        panic!("expected use");
+    };
+    assert_eq!(a.href.as_deref(), Some("#shape-copy"));
+    engine.undo();
+    engine.redo();
+    assert_eq!(engine.document.find_by_xml_id("shape-copy"), Some(imported));
+    assert_eq!(engine.document.find_by_xml_id("clone"), Some(clone));
+}
+
+#[test]
+fn saved_ungroup_retains_composed_inline_transform_and_live_clones() {
+    let mut engine = editor_for(
+        r#"<svg><g id="g" transform="translate(100 0)"><rect id="r" style="fill:red;transform:scale(2)" width="10" height="10"/></g></svg>"#,
+    );
+    let group = engine.document.find_by_xml_id("g").unwrap();
+    engine.selection.select(group);
+    let original = sivgo_dom::serialize_svg(&engine.document);
+    engine.ungroup_selected();
+    let saved = sivgo_dom::parse_svg(&sivgo_dom::serialize_svg(&engine.document)).unwrap();
+    let rect = saved.get_node(saved.find_by_xml_id("r").unwrap()).unwrap();
+    let p = rect.presentation.transform.unwrap() * sivgo_math::Point::new(1.0, 0.0);
+    assert_eq!(p.x, 102.0);
+    engine.undo();
+    assert_eq!(sivgo_dom::serialize_svg(&engine.document), original);
+
+    let mut engine = editor_for(
+        r##"<svg><g id="g"><rect width="10" height="10"/></g><use href="#g" x="30"/></svg>"##,
+    );
+    let group = engine.document.find_by_xml_id("g").unwrap();
+    engine.selection.select(group);
+    engine.ungroup_selected();
+    assert!(engine.document.get_node(group).is_some());
+    assert!(!engine.history.can_undo());
+}
+
+#[test]
+fn duplicate_and_import_keep_id_selected_text_color() {
+    let src = r#"<svg><style>#label{fill:#112233}</style><text id="label">A<tspan>B</tspan>C</text></svg>"#;
+    let mut engine = editor_for(src);
+    let id = engine.document.find_by_xml_id("label").unwrap();
+    engine.selection.select(id);
+    engine.duplicate_selected();
+    let copy = engine.document.find_by_xml_id("label-copy").unwrap();
+    assert!(
+        matches!(engine.document.get_node(copy).unwrap().presentation.fill, Some(sivgo_dom::Paint::Color(c)) if c.r == 17 && c.g == 34 && c.b == 51)
+    );
+    let mut target = editor_for(r#"<svg><text id="label">existing</text></svg>"#);
+    target.import_document(&sivgo_dom::parse_svg(src).unwrap());
+    assert!(sivgo_dom::serialize_svg(&target.document).contains("#label-copy{fill:#112233}"));
+}

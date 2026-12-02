@@ -1,6 +1,168 @@
 use super::*;
 
 #[test]
+fn new_drawings_do_not_inherit_private_document_metadata_or_legacy_settings() {
+    let mut first = EditorEngine::new(300.0, 200.0);
+    first.set_document_title("Project A");
+    first.set_document_metadata("Private attribution");
+    first.set_document_description("Client notes");
+    let defaults = DocumentDefaults::from_engine(&first);
+    let mut legacy = serde_json::to_value(defaults).unwrap();
+    legacy["title"] = "Old title".into();
+    legacy["author"] = "Old author".into();
+    legacy["description"] = "Old description".into();
+    let defaults = serde_json::from_value(legacy).unwrap();
+    let mut next = EditorEngine::new(1.0, 1.0);
+    apply_document_defaults_to_engine(&mut next, &defaults);
+    assert_eq!(next.document_size(), (300.0, 200.0));
+    for tag in ["title", "metadata", "desc"] {
+        assert_eq!(root_text(&next, tag), "");
+    }
+}
+
+#[test]
+fn appearance_preferences_remount_toolbar_with_matching_colors_and_icon_size() {
+    let app = glory::App::memory();
+    let state = AppState::new(app.scope(), DesktopContext::new());
+    app.mount(editor_app(state)).unwrap();
+    app.settle(16).unwrap();
+    let style = || {
+        let tree = app.tree();
+        tree.node(find_button(&app, "Rectangle (R)"))
+            .unwrap()
+            .descriptor
+            .view()
+            .style
+            .clone()
+    };
+    let previous = style();
+    {
+        let mut preferences = state.preferences_state.write();
+        preferences.theme = "Light".into();
+        preferences.icon_size = "Large".into();
+    }
+    app.settle(16).unwrap();
+    let large = style();
+    assert_ne!(previous.background, large.background);
+    assert_eq!(large.width, Some(UiLength::Px(40.0)));
+    state.preferences_state.write().theme = "System".into();
+    handle_native_input(state, NativeInput::SystemTheme(false));
+    app.settle(16).unwrap();
+    assert_eq!(style().background, previous.background);
+}
+
+#[test]
+fn unavailable_tool_controls_are_disabled_in_the_desktop_widget_tree() {
+    let app = glory::App::memory();
+    let state = AppState::new(app.scope(), DesktopContext::new());
+    app.mount(editor_app(state)).unwrap();
+    for (tool, label) in [
+        (ToolId::Node, "Smooth handles"),
+        (ToolId::Gradient, "Add stop"),
+    ] {
+        state.engine.write().tools.switch_to(tool);
+        state.active_tool.set(tool);
+        app.settle(16).unwrap();
+        let id = find_button(&app, label);
+        assert!(
+            matches!(app.tree().node(id).unwrap().descriptor.view().props,
+            glory::render::Props::Button(button) if !button.enabled)
+        );
+    }
+}
+
+#[test]
+fn selected_anchor_and_gradient_stop_buttons_edit_the_drawing_and_undo() {
+    let app = glory::App::memory();
+    let state = AppState::new(app.scope(), DesktopContext::new());
+    state.engine.write().load_document(
+        sivgo_dom::parse_svg(
+            r#"<svg width="80" height="80"><path id="p" d="M0,0 L20,20 L50,0"/></svg>"#,
+        )
+        .unwrap(),
+    );
+    let path = state.engine.peek().document.find_by_xml_id("p").unwrap();
+    let mouse = |x, y| sivgo_core::MouseEvent {
+        x,
+        y,
+        button: sivgo_core::MouseButton::Left,
+        modifiers: Default::default(),
+    };
+    {
+        let mut engine = state.engine.write();
+        engine.select_node(path);
+        engine.tools.switch_to(ToolId::Node);
+        engine.on_mouse_down(mouse(20., 20.));
+        engine.on_mouse_up(mouse(20., 20.));
+    }
+    state.active_tool.set(ToolId::Node);
+    app.mount(editor_app(state)).unwrap();
+    let activate = |label: &str| {
+        app.settle(16).unwrap();
+        assert!(
+            app.dispatch(find_button(&app, label), UiEvent::Activate)
+                .unwrap(),
+            "{label}"
+        );
+        app.settle(16).unwrap();
+    };
+    let snapshot = || sivgo_dom::serialize_svg(&state.engine.peek().document);
+    let original = snapshot();
+    activate("Curve segment");
+    let curve = snapshot();
+    assert_ne!(curve, original);
+    activate("Line segment");
+    assert_eq!(snapshot(), original);
+    activate("Smooth handles");
+    assert_ne!(snapshot(), original);
+    activate("Undo");
+    assert_eq!(snapshot(), original);
+
+    state.active_tool.set(ToolId::Gradient);
+    state.engine.write().tools.switch_to(ToolId::Gradient);
+    activate("Radial gradient");
+    {
+        let mut engine = state.engine.write();
+        engine.on_mouse_down(mouse(10., 10.));
+        engine.on_mouse_up(mouse(40., 10.));
+    }
+    bump_render(state.render_version);
+    let two_stops = snapshot();
+    assert!(two_stops.contains("<radialGradient"));
+    activate("Add stop");
+    let three_stops = snapshot();
+    assert_eq!(three_stops.matches("<stop").count(), 3);
+    activate("Remove stop");
+    assert_eq!(snapshot(), two_stops);
+    activate("Undo");
+    assert_eq!(snapshot(), three_stops);
+    activate("Undo");
+    assert_eq!(snapshot(), two_stops);
+}
+
+#[test]
+fn ungroup_explains_why_a_composited_group_was_retained() {
+    let app = glory::App::memory();
+    let state = AppState::new(app.scope(), DesktopContext::new());
+    let mut engine = state.engine.write();
+    engine.load_document(
+        sivgo_dom::parse_svg(
+            r#"<svg><g id="group" opacity=".5"><rect width="10" height="10"/></g></svg>"#,
+        )
+        .unwrap(),
+    );
+    let group = engine.document.find_by_xml_id("group").unwrap();
+    engine.select_node(group);
+    drop(engine);
+    state.action("object.ungroup");
+    assert!(state.engine.peek().document.get_node(group).is_some());
+    assert!(state
+        .canvas_tool_feedback
+        .peek()
+        .is_some_and(|message| message.contains("Group retained")));
+}
+
+#[test]
 fn metadata_is_not_an_editable_layer_or_object() {
     let mut engine = EditorEngine::new(800.0, 600.0);
     engine.load_document(sivgo_dom::parse_svg(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"><title>Drawing</title><desc>Notes</desc><metadata>Author</metadata><sodipodi:namedview pagecolor="#fff"/><defs><linearGradient id="paint"/></defs><rect id="shape" width="20" height="30"/></svg>"##).unwrap());
@@ -238,4 +400,97 @@ fn keyboard_text_tool_opens_its_properties_like_the_toolbar() {
     ));
     assert_eq!(*state.active_tool.peek(), ToolId::Text);
     assert_eq!(*state.inspector_panel.peek(), InspectorPanel::Text);
+}
+
+#[test]
+fn canvas_frame_tracks_document_edits_and_reuses_pixels_for_view_changes() {
+    let app = glory::App::memory();
+    let state = AppState::new(app.scope(), DesktopContext::new());
+    state.engine.write().new_document(40.0, 40.0);
+    let source = canvas_bitmap(app.scope(), state);
+    let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = writes.clone();
+    app.scope().effect(move || {
+        let _ = source.get();
+        seen.set(seen.get() + 1);
+    });
+    app.settle(16).unwrap();
+    let initial_writes = writes.get();
+    let empty = source.get();
+    for _ in 0..100 {
+        state.engine.write().viewport.pan.x += 1.0;
+        state.engine.write().tools.switch_to(ToolId::Rect);
+        bump_render(state.render_version);
+        app.settle(16).unwrap();
+    }
+    assert_eq!(writes.get(), initial_writes);
+    let doc = r#"<svg width="40" height="40"><rect width="20" height="20" fill="red"/></svg>"#;
+    state
+        .engine
+        .write()
+        .replace_drawing(sivgo_dom::parse_svg(doc).unwrap());
+    bump_render(state.render_version);
+    app.settle(16).unwrap();
+    let edited = source.get();
+    assert_ne!(empty, edited);
+    state.engine.write().undo();
+    bump_render(state.render_version);
+    app.settle(16).unwrap();
+    assert_eq!(source.get(), empty);
+    state.engine.write().redo();
+    bump_render(state.render_version);
+    app.settle(16).unwrap();
+    assert_eq!(source.get(), edited);
+    state.engine.write().new_document(40.0, 40.0);
+    bump_render(state.render_version);
+    app.settle(16).unwrap();
+    assert_eq!(source.get(), empty);
+    state
+        .engine
+        .write()
+        .load_document(sivgo_dom::parse_svg(doc).unwrap());
+    bump_render(state.render_version);
+    app.settle(16).unwrap();
+    assert_eq!(source.get(), edited);
+}
+
+#[test]
+fn distant_shapes_stay_visible_and_selectable_on_both_canvas_axes() {
+    use base64::Engine as _;
+    for (w, h, x, y, rw, rh) in [
+        (8000, 100, 7000, 0, 500, 100),
+        (100, 8000, 0, 7000, 100, 500),
+    ] {
+        let app = glory::App::memory();
+        let state = AppState::new(app.scope(), DesktopContext::new());
+        let svg = format!(
+            r#"<svg width="{w}" height="{h}"><rect id="far" x="{x}" y="{y}" width="{rw}" height="{rh}" fill="red"/></svg>"#
+        );
+        let doc = sivgo_dom::parse_svg(&svg).unwrap();
+        let target = doc.find_by_xml_id("far").unwrap();
+        state.engine.write().load_document(doc);
+        let source = canvas_bitmap(app.scope(), state);
+        app.settle(16).unwrap();
+
+        let uri = source.get();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(uri.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let (bw, bh) = (reader.info().width, reader.info().height);
+        assert_eq!(bw.max(bh), 4096);
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        let (cx, cy) = (x + rw / 2, y + rh / 2);
+        let index = ((cy * bh / h * bw + cx * bw / w) * 4) as usize;
+        assert_eq!(&pixels[index..index + 4], &[255, 0, 0, 255]);
+
+        let mut engine = state.engine.write();
+        engine.viewport.zoom = 2.0;
+        engine.viewport.pan.x = 100.0 - 2.0 * f64::from(cx);
+        engine.viewport.pan.y = 50.0 - 2.0 * f64::from(cy);
+        assert_eq!(canvas_hit_id_at(&engine, 100.0, 50.0), Some(target));
+    }
 }

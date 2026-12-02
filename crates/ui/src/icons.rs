@@ -41,9 +41,11 @@ impl EditorIcon {
     }
 
     pub fn style() -> Style {
+        let side =
+            f64::from(crate::appearance::EditorAppearance::current().tool_icon_size) * 2. / 3.;
         Style::new()
-            .width(Length::Px(16.))
-            .height(Length::Px(16.))
+            .width(Length::Px(side))
+            .height(Length::Px(side))
             .pointer_events(PointerEvents::None)
     }
 
@@ -238,7 +240,7 @@ impl EditorIcon {
         GraphicProps {
             commands,
             stroke: Some(GraphicStroke {
-                color: sapid::Theme::dark().foreground,
+                color: crate::appearance::editor_theme().foreground,
                 width: 1.8,
                 cap: StrokeCap::Round,
             }),

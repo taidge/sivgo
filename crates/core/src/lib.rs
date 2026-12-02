@@ -1699,6 +1699,25 @@ mod tests {
 
         engine.selection.add(rect_id);
         assert_eq!(engine.selected_plain_text(), None);
+
+        engine.load_document(
+            sivgo_dom::parse_svg(
+                r#"<svg><g><rect width="10" height="20"/><text fill="red">Hello</text></g></svg>"#,
+            )
+            .unwrap(),
+        );
+        let root = engine.document.root().unwrap();
+        let group = engine.document.children(root)[0];
+        engine.select_node(group);
+        assert_eq!(engine.selected_plain_text(), None);
+        engine.cut();
+        let fragment = engine.clipboard_svg_text().unwrap();
+        assert!(fragment.contains("<rect") && fragment.contains("Hello"));
+        engine.set_clipboard_svg_text(fragment);
+        engine.paste();
+        let pasted = *engine.document.children(root).last().unwrap();
+        assert_eq!(engine.document.children(pasted).len(), 2);
+        assert!(sivgo_dom::serialize_svg(&engine.document).contains("Hello"));
     }
 
     #[test]

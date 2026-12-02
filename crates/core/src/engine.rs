@@ -25,6 +25,13 @@ use sivgo_path_ops::{
 };
 use sivgo_text::{FontStyleKind, TextAnchor as TextEngineAnchor, TextEngine};
 
+mod copy_subtree;
+mod filter_history;
+mod text_edit;
+use copy_subtree::CopySubtree;
+use filter_history::EditFilterCommand;
+use text_edit::TextLineHeightCommand;
+
 use crate::selection::element_bounding_box;
 
 use crate::command::Command;
@@ -141,37 +148,6 @@ pub struct EngineTextState {
     pub letter_spacing: f64,
     pub word_spacing: f64,
     pub text_anchor: String,
-}
-
-#[derive(Debug, Clone)]
-struct DocumentSnapshotCommand {
-    description: String,
-    before: SvgDocument,
-    after: SvgDocument,
-}
-
-impl DocumentSnapshotCommand {
-    fn new(description: impl Into<String>, before: SvgDocument, after: SvgDocument) -> Self {
-        Self {
-            description: description.into(),
-            before,
-            after,
-        }
-    }
-}
-
-impl Command for DocumentSnapshotCommand {
-    fn execute(&mut self, doc: &mut SvgDocument) {
-        *doc = self.after.clone();
-    }
-
-    fn undo(&mut self, doc: &mut SvgDocument) {
-        *doc = self.before.clone();
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
 }
 
 /// The top-level editor engine.
@@ -568,7 +544,7 @@ impl EditorEngine {
                 context.neighbor_centers_y.push(center.y);
             }
 
-            if let Some(path) = element_to_path(&node.element) {
+            if let Some(path) = self.geometry_path(node) {
                 if !path.is_empty() {
                     context.paths.push(path);
                 }
@@ -877,11 +853,7 @@ impl EditorEngine {
             return;
         }
         let id = self.selection.primary().unwrap();
-        if let Some(node) = self.document.get_node(id) {
-            if !matches!(&node.element, SvgElement::Group(_)) {
-                return;
-            }
-        } else {
+        if !UngroupCommand::can_ungroup(&self.document, id) {
             return;
         }
         let children: Vec<NodeId> = self.document.children(id).to_vec();
@@ -1050,35 +1022,25 @@ impl EditorEngine {
             return;
         }
 
-        let mut commands: Vec<Box<dyn Command>> = Vec::new();
+        let mut copies = Vec::new();
+        let styles = sivgo_style::stylesheet_overrides(&self.document);
         for &id in &ids {
-            if let Some(node) = self.document.get_node(id) {
-                let parent = match node.parent {
-                    Some(p) => p,
-                    None => continue,
-                };
-                let mut pres = node.presentation.clone();
-                // Apply a small offset via transform.
-                let offset = sivgo_math::Transform2D::translate(10.0, 10.0);
-                let current = pres.transform.unwrap_or(sivgo_math::Transform2D::IDENTITY);
-                pres.transform = Some(current.then(&offset));
-
-                commands.push(Box::new(AddNodeCommand::new(
-                    parent,
-                    node.element.clone(),
-                    pres,
-                    None,
-                )));
+            let Some(node) = self.document.get_node(id) else {
+                continue;
+            };
+            let Some(parent) = node.parent else { continue };
+            if self
+                .document
+                .ancestors(id)
+                .iter()
+                .any(|p| self.selection.is_selected(*p))
+            {
+                continue;
             }
+            copies.push(CopySubtree::new(&self.document, id, parent, true, &styles));
         }
-
-        if !commands.is_empty() {
-            if commands.len() == 1 {
-                self.execute(commands.into_iter().next().unwrap());
-            } else {
-                self.execute(Box::new(CompoundCommand::new("Duplicate", commands)));
-            }
-        }
+        let commands = CopySubtree::commands(copies, &mut self.used_xml_ids());
+        self.execute_command_batch("Duplicate", commands);
     }
 
     /// Create SVG `<use>` clones for the selected elements.
@@ -1515,25 +1477,13 @@ impl EditorEngine {
         target_parent: NodeId,
         target_doc: &mut SvgDocument,
     ) -> Option<NodeId> {
-        let source = source_doc.get_node(source_id)?;
-        let new_id = target_doc.add_node(source.element.clone());
-        if let Some(new_node) = target_doc.get_node_mut(new_id) {
-            new_node.presentation = source.presentation.clone();
-            new_node.xml_id = source.xml_id.clone();
-            new_node.attributes = source.attributes.clone();
-            new_node.namespaces = source.namespaces.clone();
-            new_node.required_features = source.required_features.clone();
-            new_node.required_extensions = source.required_extensions.clone();
-            new_node.system_language = source.system_language.clone();
+        let copies = source_doc.copy_subtree_nodes(source_id)?;
+        let root = copies.first()?.id;
+        for node in copies {
+            target_doc.insert_node(node);
         }
-        target_doc.append_child(target_parent, new_id);
-
-        let children: Vec<NodeId> = source_doc.children(source_id).to_vec();
-        for child_id in children {
-            Self::deep_clone_between(source_doc, child_id, new_id, target_doc);
-        }
-
-        Some(new_id)
+        target_doc.append_child(target_parent, root);
+        Some(root)
     }
 
     fn insertion_parent(&self) -> Option<NodeId> {
@@ -1589,6 +1539,19 @@ impl EditorEngine {
 
         let mut chunks = Vec::new();
         for id in roots {
+            // A group is a graphical object even when its descendants include text.
+            // Preserve the entire subtree on the SVG clipboard.
+            if !matches!(
+                self.document.get_node(id)?.element,
+                SvgElement::Text(_)
+                    | SvgElement::TSpan(_)
+                    | SvgElement::TextPath(_)
+                    | SvgElement::FlowRoot(_)
+                    | SvgElement::FlowPara(_)
+                    | SvgElement::FlowSpan(_)
+            ) {
+                return None;
+            }
             let mut text = String::new();
             self.collect_plain_text(id, &mut text);
             if text.trim().is_empty() {
@@ -1598,24 +1561,6 @@ impl EditorEngine {
         }
 
         (!chunks.is_empty()).then(|| chunks.join("\n"))
-    }
-
-    fn collect_plain_text(&self, id: NodeId, out: &mut String) {
-        let Some(node) = self.document.get_node(id) else {
-            return;
-        };
-        match &node.element {
-            SvgElement::Text(attrs) => out.push_str(&attrs.text_content),
-            SvgElement::TSpan(attrs) => out.push_str(&attrs.text_content),
-            SvgElement::TextPath(attrs) => out.push_str(&attrs.text_content),
-            SvgElement::FlowPara(attrs) => out.push_str(&attrs.text_content),
-            SvgElement::FlowSpan(attrs) => out.push_str(&attrs.text_content),
-            _ => {}
-        }
-
-        for &child in self.document.children(id) {
-            self.collect_plain_text(child, out);
-        }
     }
 
     /// Return the internal clipboard as one SVG document suitable for a native
@@ -1684,52 +1629,20 @@ impl EditorEngine {
             None => return,
         };
 
-        let entries = self.clipboard.clone();
-        let mut commands: Vec<Box<dyn Command>> = Vec::new();
-
-        for entry in &entries {
-            let parsed_doc = match sivgo_dom::parse_svg(&entry.svg_xml) {
-                Ok(d) => d,
-                Err(_) => continue,
+        let mut used = self.used_xml_ids();
+        let mut commands = Vec::new();
+        for entry in &self.clipboard {
+            let Ok(source) = sivgo_dom::parse_svg(&entry.svg_xml) else {
+                continue;
             };
-
-            let parsed_root = match parsed_doc.root() {
-                Some(r) => r,
-                None => continue,
-            };
-
-            // The children of the parsed `<svg>` wrapper are the actual elements.
-            let children: Vec<NodeId> = parsed_doc.children(parsed_root).to_vec();
-            for child_id in children {
-                if let Some(child_node) = parsed_doc.get_node(child_id) {
-                    let mut pres = child_node.presentation.clone();
-
-                    if apply_offset {
-                        let offset = Transform2D::translate(10.0, 10.0);
-                        let current = pres.transform.unwrap_or(Transform2D::IDENTITY);
-                        pres.transform = Some(current.then(&offset));
-                    }
-
-                    let child_children: Vec<NodeId> = parsed_doc.children(child_id).to_vec();
-                    if child_children.is_empty() {
-                        // Leaf node -- use AddNodeCommand directly.
-                        commands.push(Box::new(AddNodeCommand::new(
-                            parent,
-                            child_node.element.clone(),
-                            pres,
-                            None,
-                        )));
-                    } else {
-                        // Subtree -- use PasteSubtreeCommand.
-                        commands.push(Box::new(PasteSubtreeCommand::from_parsed(
-                            &parsed_doc,
-                            child_id,
-                            parent,
-                            pres,
-                        )));
-                    }
-                }
-            }
+            let Some(root) = source.root() else { continue };
+            let styles = sivgo_style::stylesheet_overrides(&source);
+            let copies = source
+                .children(root)
+                .iter()
+                .map(|&id| CopySubtree::new(&source, id, parent, apply_offset, &styles))
+                .collect();
+            commands.extend(CopySubtree::commands(copies, &mut used));
         }
 
         if !commands.is_empty() {
@@ -1766,31 +1679,13 @@ impl EditorEngine {
             return 0;
         };
 
-        let mut commands: Vec<Box<dyn Command>> = Vec::new();
-        for child_id in source.children(source_root).to_vec() {
-            let Some(child) = source.get_node(child_id) else {
-                continue;
-            };
-            // `<defs>` and other non-rendering containers come along with the
-            // elements that reference them.
-            let presentation = child.presentation.clone();
-            if source.children(child_id).is_empty() {
-                commands.push(Box::new(AddNodeCommand::new(
-                    parent,
-                    child.element.clone(),
-                    presentation,
-                    None,
-                )));
-            } else {
-                commands.push(Box::new(PasteSubtreeCommand::from_parsed(
-                    source,
-                    child_id,
-                    parent,
-                    presentation,
-                )));
-            }
-        }
-
+        let styles = sivgo_style::stylesheet_overrides(source);
+        let copies = source
+            .children(source_root)
+            .iter()
+            .map(|&id| CopySubtree::new(source, id, parent, false, &styles))
+            .collect();
+        let commands = CopySubtree::commands(copies, &mut self.used_xml_ids());
         let count = commands.len();
         if count > 0 {
             self.selection.clear();
@@ -2098,14 +1993,18 @@ impl EditorEngine {
         format!("sivgo-filter-{suffix}")
     }
 
-    fn ensure_defs_in_doc(doc: &mut SvgDocument) -> Option<NodeId> {
-        let root = doc.root()?;
-        if let Some(id) = doc.children(root).iter().copied().find(|id| {
+    fn find_defs(doc: &SvgDocument) -> Option<NodeId> {
+        doc.children(doc.root()?).iter().copied().find(|&id| {
             matches!(
-                doc.get_node(*id).map(|n| &n.element),
+                doc.get_node(id).map(|n| &n.element),
                 Some(SvgElement::Defs(_))
             )
-        }) {
+        })
+    }
+
+    fn ensure_defs_in_doc(doc: &mut SvgDocument) -> Option<NodeId> {
+        let root = doc.root()?;
+        if let Some(id) = Self::find_defs(doc) {
             return Some(id);
         }
 
@@ -2578,17 +2477,19 @@ impl EditorEngine {
         let Some(target_id) = self.selected_filter_target_id() else {
             return false;
         };
-        let mut after = self.document.clone();
-        let mut entries = Self::selected_filter_primitives_in_doc(&after, target_id);
-        update(&mut entries);
-        if Self::rebuild_filter_in_doc(&mut after, target_id, &entries).is_none() {
+        if self.document.root().is_none() {
             return false;
         }
-        let before = self.document.clone();
-        self.execute(Box::new(DocumentSnapshotCommand::new(
+        let mut entries = Self::selected_filter_primitives_in_doc(&self.document, target_id);
+        let before = entries.clone();
+        update(&mut entries);
+        if before == entries {
+            return false;
+        }
+        self.execute(Box::new(EditFilterCommand::new(
             description,
-            before,
-            after,
+            target_id,
+            entries,
         )));
         self.events.emit(EditorEvent::SelectionChanged);
         true
@@ -2939,33 +2840,10 @@ impl EditorEngine {
     // Text editing operations
     // -----------------------------------------------------------------------
 
-    fn text_content_from_element(element: &SvgElement) -> Option<String> {
-        match element {
-            SvgElement::Text(attrs) => Some(attrs.text_content.clone()),
-            SvgElement::TSpan(attrs) => Some(attrs.text_content.clone()),
-            SvgElement::TextPath(attrs) => Some(attrs.text_content.clone()),
-            SvgElement::FlowPara(attrs) => Some(attrs.text_content.clone()),
-            SvgElement::FlowSpan(attrs) => Some(attrs.text_content.clone()),
-            _ => None,
-        }
-    }
-
-    fn set_text_content_on_element(element: &mut SvgElement, content: String) -> bool {
-        match element {
-            SvgElement::Text(attrs) => attrs.text_content = content,
-            SvgElement::TSpan(attrs) => attrs.text_content = content,
-            SvgElement::TextPath(attrs) => attrs.text_content = content,
-            SvgElement::FlowPara(attrs) => attrs.text_content = content,
-            SvgElement::FlowSpan(attrs) => attrs.text_content = content,
-            _ => return false,
-        }
-        true
-    }
-
     fn selected_text_node_id(&self) -> Option<NodeId> {
         let id = self.selection.primary()?;
         let node = self.document.get_node(id)?;
-        Self::text_content_from_element(&node.element).map(|_| id)
+        text_edit::direct_text(&node.element).map(|_| id)
     }
 
     fn text_font_family(node: &SvgNode) -> String {
@@ -3041,8 +2919,10 @@ impl EditorEngine {
     pub fn selected_text_state(&self) -> Option<EngineTextState> {
         let id = self.selected_text_node_id()?;
         let node = self.document.get_node(id)?;
+        let mut content = String::new();
+        self.collect_plain_text(id, &mut content);
         Some(EngineTextState {
-            content: Self::text_content_from_element(&node.element)?,
+            content,
             font_family: Self::text_font_family(node),
             font_size: Self::text_font_size(node),
             font_weight: Self::text_font_weight(node),
@@ -3064,30 +2944,6 @@ impl EditorEngine {
                 .unwrap_or(0.0),
             text_anchor: Self::text_anchor(node),
         })
-    }
-
-    /// Set text content on the primary selected text-like node.
-    pub fn set_selected_text_content(&mut self, content: String) -> bool {
-        let Some(id) = self.selected_text_node_id() else {
-            return false;
-        };
-        let Some(node) = self.document.get_node(id) else {
-            return false;
-        };
-        let old_element = node.element.clone();
-        let old_presentation = node.presentation.clone();
-        let mut new_element = old_element.clone();
-        if !Self::set_text_content_on_element(&mut new_element, content) {
-            return false;
-        }
-        self.execute(Box::new(ModifyElementCommand::new(
-            id,
-            old_element,
-            new_element,
-            old_presentation.clone(),
-            old_presentation,
-        )));
-        true
     }
 
     fn modify_selected_text_presentation<F>(&mut self, description: &str, update: F) -> bool
@@ -3270,19 +3126,19 @@ impl EditorEngine {
         let Some(id) = self.selected_text_node_id() else {
             return false;
         };
-        let mut after = self.document.clone();
-        if let Some(node) = after.get_node_mut(id) {
-            node.attributes.insert(
-                "line-height".to_string(),
-                line_height.clamp(0.1, 20.0).to_string(),
-            );
+        let value = line_height.clamp(0.1, 20.0).to_string();
+        if self
+            .document
+            .get_node(id)
+            .and_then(|n| n.attributes.get("line-height"))
+            == Some(&value)
+        {
+            return true;
         }
-        let before = self.document.clone();
-        self.execute(Box::new(DocumentSnapshotCommand::new(
-            "Set text line height",
-            before,
-            after,
-        )));
+        self.execute(Box::new(TextLineHeightCommand {
+            id,
+            value: Some(value),
+        }));
         true
     }
 
@@ -3316,7 +3172,7 @@ impl EditorEngine {
             .iter()
             .filter_map(|&id| {
                 let node = self.document.get_node(id)?;
-                let mut path = element_to_path(&node.element)?;
+                let mut path = self.geometry_path(node)?;
                 if path.is_empty() {
                     return None;
                 }
@@ -4488,7 +4344,7 @@ impl EditorEngine {
             if matches!(node.element, SvgElement::Path(_)) {
                 continue;
             }
-            let Some(path) = element_to_path(&node.element) else {
+            let Some(path) = self.geometry_path(node) else {
                 continue;
             };
             let mut new_presentation = node.presentation.clone();
@@ -5041,6 +4897,45 @@ impl EditorEngine {
         }
     }
 
+    fn geometry_path(&self, node: &SvgNode) -> Option<BezPath> {
+        if !matches!(
+            node.element,
+            SvgElement::Rect(_)
+                | SvgElement::Circle(_)
+                | SvgElement::Ellipse(_)
+                | SvgElement::Line(_)
+        ) {
+            return element_to_path(&node.element);
+        }
+        let (mut width, mut height) = self.document_size();
+        let mut font_size = 16.0;
+        let ancestors = self.document.ancestors(node.id);
+        for id in ancestors.into_iter().rev().chain(std::iter::once(node.id)) {
+            let current = self.document.get_node(id)?;
+            if let Some(font) = current.presentation.font_size {
+                font_size = font.resolve_px(font_size, font_size);
+            }
+            if let SvgElement::Svg(attrs) = &current.element {
+                if let Some(vb) = attrs.view_box {
+                    (width, height) = (vb.width, vb.height);
+                } else {
+                    width = attrs
+                        .width
+                        .map_or(width, |v| v.resolve_px(font_size, width));
+                    height = attrs
+                        .height
+                        .map_or(height, |v| v.resolve_px(font_size, height));
+                }
+            }
+        }
+        sivgo_path_ops::convert::element_to_path_in_viewport(
+            &node.element,
+            width,
+            height,
+            font_size,
+        )
+    }
+
     /// Get page dimensions from the root SVG element.
     fn get_page_size(&self) -> (f64, f64) {
         if let Some(root) = self.document.root() {
@@ -5487,7 +5382,14 @@ impl EditorEngine {
             return;
         }
 
-        let layer_ids: Vec<NodeId> = layers.into_iter().map(|(id, _)| id).collect();
+        let layer_ids: Vec<NodeId> = layers
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|&id| UngroupCommand::can_ungroup(&self.document, id))
+            .collect();
+        if layer_ids.is_empty() {
+            return;
+        }
         let commands: Vec<Box<dyn Command>> = layer_ids
             .iter()
             .copied()
@@ -5917,124 +5819,6 @@ mod interaction_performance_tests {
         engine.on_mouse_move(MouseEvent::left(9.0, 9.0));
 
         assert!(engine.last_snap_indicator.is_none());
-    }
-}
-
-// ---------------------------------------------------------------------------
-// PasteSubtreeCommand -- inserts a subtree into the document
-// ---------------------------------------------------------------------------
-
-/// Snapshot of one node for serialization-independent paste.
-#[derive(Debug, Clone)]
-struct SubtreeSnapshot {
-    element: SvgElement,
-    presentation: PresentationAttrs,
-    xml_id: Option<String>,
-    attributes: std::collections::HashMap<String, String>,
-    namespaces: std::collections::HashMap<String, String>,
-    children: Vec<SubtreeSnapshot>,
-}
-
-/// A command that pastes a full subtree (a node with descendants) into the
-/// document.  Unlike `AddNodeCommand` (which only adds leaf nodes), this
-/// command deep-inserts the whole subtree in a single execute call.
-#[derive(Debug)]
-struct PasteSubtreeCommand {
-    parent_id: NodeId,
-    snapshot: SubtreeSnapshot,
-    /// Ids created during execute, used for undo.
-    created_ids: Vec<NodeId>,
-    /// The top-level node id, for undo bookkeeping.
-    root_created_id: Option<NodeId>,
-}
-
-impl PasteSubtreeCommand {
-    /// Build a `PasteSubtreeCommand` from a parsed temporary document.
-    ///
-    /// `node_id` is the id of the root of the subtree inside `parsed_doc`.
-    /// `parent_id` is the id in the *real* document where the subtree will
-    /// be inserted.  `pres_override` replaces the root node's presentation
-    /// attrs (used to apply the paste offset).
-    fn from_parsed(
-        parsed_doc: &SvgDocument,
-        node_id: NodeId,
-        parent_id: NodeId,
-        pres_override: PresentationAttrs,
-    ) -> Self {
-        let mut snapshot = Self::snapshot_subtree(parsed_doc, node_id);
-        snapshot.presentation = pres_override;
-        Self {
-            parent_id,
-            snapshot,
-            created_ids: Vec::new(),
-            root_created_id: None,
-        }
-    }
-
-    fn snapshot_subtree(doc: &SvgDocument, node_id: NodeId) -> SubtreeSnapshot {
-        let node = doc
-            .get_node(node_id)
-            .expect("node must exist in parsed doc");
-        let children_ids: Vec<NodeId> = doc.children(node_id).to_vec();
-        let children = children_ids
-            .iter()
-            .map(|&cid| Self::snapshot_subtree(doc, cid))
-            .collect();
-
-        SubtreeSnapshot {
-            element: node.element.clone(),
-            presentation: node.presentation.clone(),
-            xml_id: node.xml_id.clone(),
-            attributes: node.attributes.clone(),
-            namespaces: node.namespaces.clone(),
-            children,
-        }
-    }
-
-    /// Recursively insert a snapshot subtree into the document under `parent`.
-    fn insert_snapshot(
-        doc: &mut SvgDocument,
-        snapshot: &SubtreeSnapshot,
-        parent: NodeId,
-        created_ids: &mut Vec<NodeId>,
-    ) -> NodeId {
-        let id = doc.add_node(snapshot.element.clone());
-        if let Some(node) = doc.get_node_mut(id) {
-            node.presentation = snapshot.presentation.clone();
-            node.xml_id = snapshot.xml_id.clone();
-            node.attributes = snapshot.attributes.clone();
-            node.namespaces = snapshot.namespaces.clone();
-        }
-        doc.append_child(parent, id);
-        created_ids.push(id);
-
-        for child_snap in &snapshot.children {
-            Self::insert_snapshot(doc, child_snap, id, created_ids);
-        }
-
-        id
-    }
-}
-
-impl Command for PasteSubtreeCommand {
-    fn execute(&mut self, doc: &mut SvgDocument) {
-        self.created_ids.clear();
-        let root_id =
-            Self::insert_snapshot(doc, &self.snapshot, self.parent_id, &mut self.created_ids);
-        self.root_created_id = Some(root_id);
-    }
-
-    fn undo(&mut self, doc: &mut SvgDocument) {
-        // Remove in reverse order so children are removed before parents.
-        for &id in self.created_ids.iter().rev() {
-            doc.remove_node(id);
-        }
-        self.created_ids.clear();
-        self.root_created_id = None;
-    }
-
-    fn description(&self) -> &str {
-        "Paste subtree"
     }
 }
 

@@ -1,4 +1,4 @@
-﻿//! Server-side SVG export handler.
+//! Server-side SVG export handler.
 //!
 //! Accepts SVG content, parses it with `sivgo-dom`, renders it with
 //! `sivgo-render`, and returns the result as PNG bytes or as cleaned SVG.
@@ -97,23 +97,15 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
             // The document came from an unauthenticated request, so file-system
             // image references are refused: an `<image href>` is attacker
             // controlled and would otherwise read server-local files.
-            let premultiplied =
-                sivgo_render::render_document_to_pixmap_without_file_access(&doc, width, height);
-
-            // Un-premultiply alpha for PNG.
-            let mut pixels = premultiplied;
-            for chunk in pixels.as_chunks_mut::<4>().0 {
-                let a = chunk[3] as u16;
-                if a == 0 {
-                    chunk[0] = 0;
-                    chunk[1] = 0;
-                    chunk[2] = 0;
-                } else if a < 255 {
-                    chunk[0] = ((chunk[0] as u16 * 255 + a / 2) / a).min(255) as u8;
-                    chunk[1] = ((chunk[1] as u16 * 255 + a / 2) / a).min(255) as u8;
-                    chunk[2] = ((chunk[2] as u16 * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
+            let mut surface = sivgo_render::TinySkiaBackend::new(width, height);
+            sivgo_render::DocumentRenderer::render_to_surface_without_file_access(
+                &doc,
+                &mut surface,
+                (width, height),
+                sivgo_dom::Color::TRANSPARENT,
+            );
+            let mut pixels = surface.into_pixels();
+            sivgo_render::unpremultiply_rgba(&mut pixels);
 
             // Encode as PNG into an in-memory buffer.
             let mut png_buf: Vec<u8> = Vec::new();

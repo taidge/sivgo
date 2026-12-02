@@ -69,7 +69,7 @@ sivgo-trace               ── Bitmap-to-vector tracing
 | **sivgo-ui** | Glory / Sapid UI layer for the desktop app: canvas widget, toolbox, property panels, layer panel. |
 | **sivgo-desktop** | Desktop application entry point. Integrates Glory's Apace host and Sapid widgets, file dialogs (`rfd`), clipboard (`arboard`), and CLI argument parsing (`clap`). |
 | **sivgo-agent** | Conversational SVG proposals via an OpenAI-compatible provider. Validates proposed SVG before returning it to either host. |
-| **sivgo-web** | Web backend using Salvo. Exposes REST APIs for server-side SVG editing, rendering, export, assets, preferences, and plugins. Current storage is in-memory. |
+| **sivgo-web** | Web backend using Salvo. Exposes REST APIs for server-side SVG editing, rendering, export, assets, preferences, and plugins. SQLite transactions persist documents, revisions, sharing grants, accounts, assets, and preferences. The router also maintains process-local rate limits and audit events. |
 
 ## Key Design Decisions
 

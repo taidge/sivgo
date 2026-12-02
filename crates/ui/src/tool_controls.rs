@@ -44,6 +44,7 @@ pub enum ToolControlAction {
 
     // -- Gradient --
     SetGradientType(GradientKind),
+    SelectStop(sivgo_dom::NodeId),
     AddStop,
     RemoveStop,
 
@@ -105,6 +106,12 @@ pub struct ToolControls {
     pub snap_guides: bool,
     pub snap_objects: bool,
     pub snap_paths: bool,
+    pub node_segment: bool,
+    pub node_interior: bool,
+    pub radial: bool,
+    pub gradient_stops: Option<Vec<(sivgo_dom::NodeId, f64)>>,
+    pub selected_stop: usize,
+    pub smoothing: f64,
 }
 
 impl Widget for ToolControls {
@@ -123,8 +130,12 @@ impl Widget for ToolControls {
             ]),
             ToolId::Node => actions.extend([
                 ("Cusp", A::SetNodeType(NodeType::Cusp), false),
-                ("Smooth", A::SetNodeType(NodeType::Smooth), false),
-                ("Symmetric", A::SetNodeType(NodeType::Symmetric), false),
+                ("Smooth handles", A::SetNodeType(NodeType::Smooth), false),
+                (
+                    "Symmetric handles",
+                    A::SetNodeType(NodeType::Symmetric),
+                    false,
+                ),
                 ("Auto smooth", A::SetNodeType(NodeType::Auto), false),
                 ("Line segment", A::SetSegmentType(SegmentType::Line), false),
                 (
@@ -151,7 +162,9 @@ impl Widget for ToolControls {
             }
             ToolId::Spiral => numbers.push(("Spiral turns", 3.0, A::SetSpiralTurns)),
             ToolId::Pen | ToolId::Pencil => {
-                numbers.push(("Smoothing", 50.0, A::SetSmoothing));
+                if self.active_tool == ToolId::Pencil {
+                    numbers.push(("Smoothing (0–1)", self.smoothing, A::SetSmoothing));
+                }
                 actions.extend([
                     ("No shape", A::SetShape(PenShape::None), false),
                     ("Triangle", A::SetShape(PenShape::Triangle), false),
@@ -182,17 +195,47 @@ impl Widget for ToolControls {
                 (
                     "Linear gradient",
                     A::SetGradientType(GradientKind::Linear),
-                    false,
+                    !self.radial,
                 ),
                 (
                     "Radial gradient",
                     A::SetGradientType(GradientKind::Radial),
-                    false,
+                    self.radial,
                 ),
                 ("Add stop", A::AddStop, false),
                 ("Remove stop", A::RemoveStop, false),
             ]),
             _ => {}
+        }
+        let stop_count = self.gradient_stops.as_ref().map_or(0, Vec::len);
+        if let Some(stops) = self
+            .gradient_stops
+            .as_ref()
+            .filter(|stops| !stops.is_empty())
+        {
+            let callback = self.on_action.clone();
+            let ids: Vec<_> = stops.iter().map(|(id, _)| *id).collect();
+            let choices = stops
+                .iter()
+                .enumerate()
+                .map(|(index, (_, offset))| {
+                    (
+                        index.to_string(),
+                        format!("{} ({:.0}%)", index + 1, offset * 100.0),
+                    )
+                })
+                .collect();
+            choice_options(
+                &panel,
+                "Gradient stop",
+                self.selected_stop.to_string(),
+                choices,
+                move |key| {
+                    if let Some(id) = key.parse::<usize>().ok().and_then(|index| ids.get(index)) {
+                        callback.call(A::SelectStop(*id));
+                    }
+                },
+            )?;
         }
         for (label, value, action) in numbers {
             let callback = self.on_action.clone();
@@ -205,8 +248,40 @@ impl Widget for ToolControls {
             ("Snap to paths", A::ToggleSnapToPaths, self.snap_paths),
         ]);
         for (label, action, active) in actions {
+            let enabled = match action {
+                A::SetNodeType(NodeType::Cusp | NodeType::Auto) | A::SetShape(_) => false,
+                A::SetNodeType(_) => self.node_interior,
+                A::SetSegmentType(_) => self.node_segment,
+                A::AddStop => self.gradient_stops.is_some(),
+                A::RemoveStop => stop_count > 2,
+                _ => true,
+            };
+            if !enabled {
+                sapid::button()
+                    .theme(editor_theme())
+                    .label(label)
+                    .name(format!("{label} (unavailable)"))
+                    .size(sapid::Size::ExtraSmall)
+                    .enabled(false)
+                    .show_in(&panel)?;
+                continue;
+            }
             let callback = self.on_action.clone();
             action_button(&panel, label, active, move || callback.call(action.clone()))?;
+        }
+        let help = match self.active_tool {
+            ToolId::Node => Some(
+                "Select an interior anchor to align its handles. Persistent cusp and auto-smooth modes are unavailable.",
+            ),
+            ToolId::Gradient if self.gradient_stops.is_none() => {
+                Some("Choose a gradient type, then drag on a selected object.")
+            }
+            ToolId::Gradient => Some("Drag to draw the chosen type. Stops edit the shared fill gradient. Keep at least two stops."),
+            ToolId::Pen | ToolId::Pencil => Some("Stroke shape presets are unavailable."),
+            _ => None,
+        };
+        if let Some(help) = help {
+            text().content(help).show_in(&panel)?;
         }
         Ok(())
     }

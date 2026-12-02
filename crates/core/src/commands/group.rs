@@ -1,4 +1,4 @@
-﻿//! Command: group selected nodes into a `<g>`.
+//! Command: group selected nodes into a `<g>`.
 
 use sivgo_dom::{GroupAttrs, NodeId, PresentationAttrs, SvgDocument, SvgElement, SvgNode};
 
@@ -102,87 +102,122 @@ impl Command for GroupCommand {
 #[derive(Debug)]
 pub struct UngroupCommand {
     group_id: NodeId,
-    /// Parent of the group and its index (for undo).
-    group_parent: Option<NodeId>,
-    group_index: usize,
-    /// The children that were in the group.
-    children: Vec<NodeId>,
-    group_element: Option<SvgElement>,
-    group_presentation: Option<PresentationAttrs>,
-    group_xml_id: Option<String>,
-    group_attributes: Option<std::collections::HashMap<String, String>>,
+    group: Option<SvgNode>,
+    index: usize,
+    child_presentations: Vec<(NodeId, PresentationAttrs, Option<String>)>,
 }
 
 impl UngroupCommand {
     pub fn new(group_id: NodeId) -> Self {
         Self {
             group_id,
-            group_parent: None,
-            group_index: 0,
-            children: Vec::new(),
-            group_element: None,
-            group_presentation: None,
-            group_xml_id: None,
-            group_attributes: None,
+            group: None,
+            index: 0,
+            child_presentations: Vec::new(),
         }
+    }
+
+    /// Group compositing, clipping and conditional processing require a shared container.
+    pub fn can_ungroup(doc: &SvgDocument, id: NodeId) -> bool {
+        let Some(group) = doc.get_node(id) else {
+            return false;
+        };
+        if !matches!(group.element, SvgElement::Group(_)) || group.parent.is_none() {
+            return false;
+        }
+        if group.xml_id.as_ref().is_some_and(|id| {
+            doc.nodes().any(|(_, n)| matches!(&n.element, SvgElement::Use(a) if a.href.as_deref().and_then(|s| s.strip_prefix('#')) == Some(id.as_str())))
+        }) { return false; }
+        let overrides = sivgo_style::stylesheet_overrides(doc);
+        let presentation = overrides.get(&id).map_or_else(
+            || group.presentation.clone(),
+            |stronger| group.presentation.overridden_by(stronger),
+        );
+        presentation.opacity.is_none_or(|v| v == 1.0)
+            && presentation.mask.is_none()
+            && presentation.filter.is_none()
+            && presentation.clip_path.is_none()
+            && presentation
+                .mix_blend_mode
+                .is_none_or(|mode| mode == sivgo_dom::BlendMode::Normal)
+            && presentation.isolation != Some(true)
+            && group.required_features.is_none()
+            && group.required_extensions.is_none()
+            && group.system_language.is_none()
     }
 }
 
 impl Command for UngroupCommand {
     fn execute(&mut self, doc: &mut SvgDocument) {
-        // Record group's parent and position.
-        self.group_parent = doc.parent(self.group_id);
-        self.group_index = doc.child_index(self.group_id).unwrap_or(0);
-        if let Some(group) = doc.get_node(self.group_id) {
-            self.children = group.children.clone();
-            self.group_element = Some(group.element.clone());
-            self.group_presentation = Some(group.presentation.clone());
-            self.group_xml_id = group.xml_id.clone();
-            self.group_attributes = Some(group.attributes.clone());
+        if !Self::can_ungroup(doc, self.group_id) {
+            return;
         }
-
-        let parent = match self.group_parent {
-            Some(p) => p,
-            None => return,
-        };
-
-        // Move each child from the group to the parent, maintaining order.
-        for (insert_at, &child_id) in (self.group_index..).zip(self.children.iter()) {
-            doc.detach_node(child_id);
-            doc.insert_child_at(parent, child_id, insert_at);
+        let group = doc.get_node(self.group_id).unwrap().clone();
+        let parent = group.parent.unwrap();
+        self.index = doc.child_index(self.group_id).unwrap();
+        let overrides = sivgo_style::stylesheet_overrides(doc);
+        let effective = overrides.get(&self.group_id).map_or_else(
+            || group.presentation.clone(),
+            |stronger| group.presentation.overridden_by(stronger),
+        );
+        self.child_presentations.clear();
+        for (index, &id) in (self.index..).zip(&group.children) {
+            let child = doc.get_node_mut(id).unwrap();
+            let old_style = child.attributes.get("style").cloned();
+            self.child_presentations
+                .push((id, child.presentation.clone(), old_style.clone()));
+            let own = overrides.get(&id).map_or_else(
+                || child.presentation.clone(),
+                |stronger| child.presentation.overridden_by(stronger),
+            );
+            let mut promoted = own.inheriting_from(&effective);
+            if let Some(transform) = effective.transform {
+                let combined = own.transform.unwrap_or_default().then(&transform);
+                promoted.transform = Some(combined);
+                let inline_transform = old_style.as_deref().is_some_and(|style| {
+                    sivgo_style::parse_inline_style(style).contains_key("transform")
+                });
+                let stylesheet_transform =
+                    overrides.get(&id).is_some_and(|p| p.transform.is_some());
+                if inline_transform || stylesheet_transform {
+                    // An inline or stylesheet transform would otherwise take
+                    // precedence over the new SVG presentation attribute.
+                    let style = child.attributes.entry("style".into()).or_default();
+                    if !style.is_empty() && !style.ends_with(';') {
+                        style.push(';');
+                    }
+                    style.push_str(&format!("transform:{combined}"));
+                }
+            }
+            if effective.display == Some(sivgo_dom::Display::None) || group.hidden {
+                promoted.display = Some(sivgo_dom::Display::None);
+            }
+            child.presentation = promoted;
+            doc.detach_node(id);
+            doc.insert_child_at(parent, id, index);
         }
-
-        // Remove the now-empty group.
         doc.remove_node(self.group_id);
+        self.group = Some(group);
     }
 
     fn undo(&mut self, doc: &mut SvgDocument) {
-        let parent = match self.group_parent {
-            Some(p) => p,
-            None => return,
-        };
-
-        // Re-create the group.
-        let mut node = SvgNode::new(
-            self.group_id,
-            self.group_element
-                .clone()
-                .unwrap_or_else(|| SvgElement::Group(GroupAttrs::default())),
-        );
-        if let Some(presentation) = &self.group_presentation {
-            node.presentation = presentation.clone();
-        }
-        node.xml_id = self.group_xml_id.clone();
-        if let Some(attributes) = &self.group_attributes {
-            node.attributes = attributes.clone();
-        }
-        doc.insert_node(node);
-        doc.insert_child_at(parent, self.group_id, self.group_index);
-
-        // Move children back into the group.
-        for &child_id in &self.children {
-            doc.detach_node(child_id);
-            doc.append_child(self.group_id, child_id);
+        let Some(group) = &self.group else { return };
+        let parent = group.parent.unwrap();
+        doc.insert_node(group.clone());
+        doc.insert_child_at(parent, self.group_id, self.index);
+        for (id, previous, old_style) in &self.child_presentations {
+            let child = doc.get_node_mut(*id).unwrap();
+            child.presentation = previous.clone();
+            match old_style {
+                Some(style) => {
+                    child.attributes.insert("style".into(), style.clone());
+                }
+                None => {
+                    child.attributes.remove("style");
+                }
+            }
+            doc.detach_node(*id);
+            doc.append_child(self.group_id, *id);
         }
     }
 

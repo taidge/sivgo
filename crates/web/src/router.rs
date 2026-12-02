@@ -12,14 +12,12 @@ use salvo::prelude::*;
 use salvo::size_limiter::max_size;
 use salvo::timeout::Timeout;
 
-use crate::assets::AssetStore;
 use crate::audit::AuditLog;
 use crate::auth;
 use crate::config::ServerConfig;
 use crate::handlers;
 use crate::oauth::{OAuthClient, ReqwestOAuthHttpClient};
 use crate::plugin_registry::PluginRegistry;
-use crate::preferences::PreferencesStore;
 use crate::rate_limit::{public_rate_limit, user_rate_limit, RateLimiter, UserRateLimiter};
 use crate::store::Store;
 
@@ -78,8 +76,6 @@ pub fn create_router(store: Store, config: &ServerConfig) -> Service {
     };
 
     // Create additional stores.
-    let asset_store = AssetStore::new();
-    let prefs_store = PreferencesStore::new();
     let plugin_registry = PluginRegistry::new();
     let audit_log = AuditLog::default();
     let oauth_client = OAuthClient::from_env(Arc::new(ReqwestOAuthHttpClient::new()));
@@ -124,7 +120,14 @@ pub fn create_router(store: Store, config: &ServerConfig) -> Service {
                         .get(handlers::documents::get_document)
                         .put(handlers::documents::update_document)
                         .delete(handlers::documents::delete_document)
-                        .push(Router::with_path("versions").get(handlers::documents::list_versions))
+                        .push(
+                            Router::with_path("versions")
+                                .get(handlers::documents::list_versions)
+                                .push(
+                                    Router::with_path("{version}")
+                                        .get(handlers::documents::get_version),
+                                ),
+                        )
                         .push(
                             Router::with_path("shares")
                                 .get(handlers::shares::list_shares)
@@ -178,8 +181,6 @@ pub fn create_router(store: Store, config: &ServerConfig) -> Service {
         .hoop(
             affix_state::inject(store)
                 .inject(config.clone())
-                .inject(asset_store)
-                .inject(prefs_store)
                 .inject(plugin_registry)
                 .inject(audit_log)
                 .inject(handlers::agent::AgentService::from_env())

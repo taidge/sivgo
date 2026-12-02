@@ -1,4 +1,4 @@
-﻿//! Conversion utilities: shape-to-path, combine, break apart, reverse.
+//! Conversion utilities: shape-to-path, combine, break apart, reverse.
 
 use sivgo_dom::{
     CircleAttrs, EllipseAttrs, LineAttrs, PolygonAttrs, PolylineAttrs, RectAttrs, SvgElement,
@@ -15,11 +15,45 @@ use sivgo_math::{BezPath, PathSegment, Point};
 /// `Polygon`, and `Path`. Returns `None` for non-shape elements (e.g. `<g>`,
 /// `<defs>`, filters, etc.).
 pub fn element_to_path(element: &SvgElement) -> Option<BezPath> {
+    shape_to_path(element, None)
+}
+
+/// Resolve relative lengths in document user space before constructing the path.
+pub fn element_to_path_in_viewport(
+    element: &SvgElement,
+    width: f64,
+    height: f64,
+    font_size: f64,
+) -> Option<BezPath> {
+    shape_to_path(element, Some((width, height, font_size)))
+}
+
+fn shape_to_path(element: &SvgElement, viewport: Option<(f64, f64, f64)>) -> Option<BezPath> {
+    let (width, height, font_size) = viewport.unwrap_or_default();
+    let resolve = |length: sivgo_dom::SvgLength, reference: f64| {
+        if viewport.is_some() {
+            length.resolve_px(font_size, reference)
+        } else {
+            length.to_px()
+        }
+    };
+    let x = |length| resolve(length, width);
+    let y = |length| resolve(length, height);
     match element {
-        SvgElement::Rect(attrs) => Some(rect_to_path(attrs)),
-        SvgElement::Circle(attrs) => Some(circle_to_path(attrs)),
-        SvgElement::Ellipse(attrs) => Some(ellipse_to_path(attrs)),
-        SvgElement::Line(attrs) => Some(line_to_path(attrs)),
+        SvgElement::Rect(a) => Some(rect_path(
+            x(a.x),
+            y(a.y),
+            x(a.width),
+            y(a.height),
+            x(a.rx),
+            y(a.ry),
+        )),
+        SvgElement::Circle(a) => {
+            let radius = resolve(a.r, width.hypot(height) / std::f64::consts::SQRT_2);
+            Some(ellipse_to_path_impl(x(a.cx), y(a.cy), radius, radius))
+        }
+        SvgElement::Ellipse(a) => Some(ellipse_to_path_impl(x(a.cx), y(a.cy), x(a.rx), y(a.ry))),
+        SvgElement::Line(a) => Some(line_path(x(a.x1), y(a.y1), x(a.x2), y(a.y2))),
         SvgElement::Polyline(attrs) => Some(polyline_to_path(attrs)),
         SvgElement::Polygon(attrs) => Some(polygon_to_path_element(attrs)),
         SvgElement::Path(attrs) => Some(attrs.d.clone()),
@@ -31,13 +65,17 @@ pub fn element_to_path(element: &SvgElement) -> Option<BezPath> {
 ///
 /// Handles `rx`/`ry` for rounded corners using cubic Bezier arcs.
 pub fn rect_to_path(attrs: &RectAttrs) -> BezPath {
-    let x = attrs.x.value;
-    let y = attrs.y.value;
-    let w = attrs.width.value;
-    let h = attrs.height.value;
-    let mut rx = attrs.rx.value;
-    let mut ry = attrs.ry.value;
+    rect_path(
+        attrs.x.to_px(),
+        attrs.y.to_px(),
+        attrs.width.to_px(),
+        attrs.height.to_px(),
+        attrs.rx.to_px(),
+        attrs.ry.to_px(),
+    )
+}
 
+fn rect_path(x: f64, y: f64, w: f64, h: f64, mut rx: f64, mut ry: f64) -> BezPath {
     // Clamp rx/ry per SVG spec.
     if rx > w / 2.0 {
         rx = w / 2.0;
@@ -110,18 +148,18 @@ pub fn rect_to_path(attrs: &RectAttrs) -> BezPath {
 
 /// Convert a `<circle>` to a `BezPath` using four cubic Bezier arcs.
 pub fn circle_to_path(attrs: &CircleAttrs) -> BezPath {
-    let cx = attrs.cx.value;
-    let cy = attrs.cy.value;
-    let r = attrs.r.value;
+    let cx = attrs.cx.to_px();
+    let cy = attrs.cy.to_px();
+    let r = attrs.r.to_px();
     ellipse_to_path_impl(cx, cy, r, r)
 }
 
 /// Convert an `<ellipse>` to a `BezPath` using four cubic Bezier arcs.
 pub fn ellipse_to_path(attrs: &EllipseAttrs) -> BezPath {
-    let cx = attrs.cx.value;
-    let cy = attrs.cy.value;
-    let rx = attrs.rx.value;
-    let ry = attrs.ry.value;
+    let cx = attrs.cx.to_px();
+    let cy = attrs.cy.to_px();
+    let rx = attrs.rx.to_px();
+    let ry = attrs.ry.to_px();
     ellipse_to_path_impl(cx, cy, rx, ry)
 }
 
@@ -172,9 +210,18 @@ fn ellipse_to_path_impl(cx: f64, cy: f64, rx: f64, ry: f64) -> BezPath {
 
 /// Convert a `<line>` to a `BezPath`.
 pub fn line_to_path(attrs: &LineAttrs) -> BezPath {
+    line_path(
+        attrs.x1.to_px(),
+        attrs.y1.to_px(),
+        attrs.x2.to_px(),
+        attrs.y2.to_px(),
+    )
+}
+
+fn line_path(x1: f64, y1: f64, x2: f64, y2: f64) -> BezPath {
     let mut path = BezPath::new();
-    path.move_to(Point::new(attrs.x1.value, attrs.y1.value));
-    path.line_to(Point::new(attrs.x2.value, attrs.y2.value));
+    path.move_to(Point::new(x1, y1));
+    path.line_to(Point::new(x2, y2));
     path
 }
 

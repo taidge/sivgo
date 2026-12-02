@@ -20,7 +20,7 @@ pub fn serialize_svg(doc: &SvgDocument) -> String {
             "xml".to_owned(),
             "http://www.w3.org/XML/1998/namespace".to_owned(),
         )]);
-        serialize_node(doc, root_id, &mut w, true, &namespaces);
+        serialize_node(doc, root_id, &mut w, true, &namespaces, false);
     }
 
     w.end_document()
@@ -118,6 +118,7 @@ fn serialize_node(
     w: &mut XmlWriter,
     is_root: bool,
     inherited_namespaces: &BTreeMap<String, String>,
+    preserve_parent_text: bool,
 ) {
     let node = match doc.get_node(id) {
         Some(n) => n,
@@ -195,24 +196,27 @@ fn serialize_node(
         }
     }
 
-    // Text content for text-bearing elements.
-    let text_content = get_text_content(&node.element);
-
-    // Children.
-    let children = doc.children(id);
-    if children.is_empty() && text_content.is_none() {
-        w.end_element();
-    } else {
-        if let Some(text) = text_content {
-            if !text.is_empty() {
-                w.write_text(text);
+    let text = get_text_content(&node.element);
+    let preserve_text = preserve_parent_text || text.is_some();
+    w.set_preserve_whitespaces(preserve_text);
+    for slot in 0..=node.children.len() {
+        if let Some(text) = text {
+            let part = node.text_at(text, slot);
+            if !part.is_empty() {
+                // xmlwriter handles '<' but passes '&' and ']]>' through unchanged.
+                if part.contains('&') || part.contains("]]>") {
+                    w.write_text(&part.replace('&', "&amp;").replace("]]>", "]]&gt;"));
+                } else {
+                    w.write_text(part);
+                }
             }
         }
-        for &child_id in children {
-            serialize_node(doc, child_id, w, false, &namespaces);
+        if let Some(&id) = node.children.get(slot) {
+            serialize_node(doc, id, w, false, &namespaces, preserve_text);
         }
-        w.end_element();
     }
+    w.end_element();
+    w.set_preserve_whitespaces(preserve_parent_text);
 }
 
 /// Extract text content from elements that carry it.

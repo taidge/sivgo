@@ -10,6 +10,7 @@ use crate::observer::DomEvent;
 pub struct SvgDocument {
     nodes: HashMap<NodeId, SvgNode>,
     root: Option<NodeId>,
+    revision: std::sync::OnceLock<u64>,
     /// Accumulated DOM events that can be drained by consumers.
     events: Vec<DomEvent>,
 }
@@ -20,8 +21,20 @@ impl SvgDocument {
         Self {
             nodes: HashMap::new(),
             root: None,
+            revision: Default::default(),
             events: Vec::new(),
         }
+    }
+
+    /// Identity of the current document contents for derived render caches.
+    /// Clones can share a revision until their first mutable access. Tokens
+    /// also distinguish independent documents with the same edit count.
+    pub fn revision(&self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self
+            .revision
+            .get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
     /// The root node id (typically the `<svg>` element).
@@ -31,6 +44,7 @@ impl SvgDocument {
 
     /// Set the root node.
     pub fn set_root(&mut self, id: NodeId) {
+        self.revision.take();
         self.root = Some(id);
     }
 
@@ -90,12 +104,14 @@ impl SvgDocument {
 
     /// Get a mutable reference to a node.
     pub fn get_node_mut(&mut self, id: NodeId) -> Option<&mut SvgNode> {
+        self.revision.take();
         self.nodes.get_mut(&id)
     }
 
     /// Insert a new element into the document (not yet attached to any parent).
     /// Returns the assigned [`NodeId`].
     pub fn add_node(&mut self, element: SvgElement) -> NodeId {
+        self.revision.take();
         let id = NodeId::new();
         let node = SvgNode::new(id, element);
         self.nodes.insert(id, node);
@@ -105,6 +121,7 @@ impl SvgDocument {
 
     /// Insert a node with full data (used by the parser and the editor engine).
     pub fn insert_node(&mut self, node: SvgNode) {
+        self.revision.take();
         let id = node.id;
         self.nodes.insert(id, node);
         self.events.push(DomEvent::NodeAdded(id));
@@ -116,6 +133,7 @@ impl SvgDocument {
     /// previously attached to a different parent it is **not** automatically
     /// detached – call [`Self::remove_node`] first if needed.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        self.revision.take();
         // Record child's parent.
         if let Some(child_node) = self.nodes.get_mut(&child) {
             child_node.parent = Some(parent);
@@ -131,6 +149,7 @@ impl SvgDocument {
 
     /// Remove a node (and all its descendants) from the document.
     pub fn remove_node(&mut self, id: NodeId) {
+        self.revision.take();
         // Collect the ids to remove via DFS.
         let ids = self.traverse_pre_order(id);
 
@@ -166,6 +185,7 @@ impl SvgDocument {
     /// Both nodes must already exist in the document.  If `index` exceeds the
     /// current child count, the child is appended at the end.
     pub fn insert_child_at(&mut self, parent: NodeId, child: NodeId, index: usize) {
+        self.revision.take();
         // Record child's parent.
         if let Some(child_node) = self.nodes.get_mut(&child) {
             child_node.parent = Some(parent);
@@ -184,6 +204,7 @@ impl SvgDocument {
     ///
     /// Returns the former parent and the index at which the node was located.
     pub fn detach_node(&mut self, id: NodeId) -> Option<(NodeId, usize)> {
+        self.revision.take();
         let parent_id = self.nodes.get(&id)?.parent?;
         let index = if let Some(parent) = self.nodes.get(&parent_id) {
             parent.children.iter().position(|c| *c == id).unwrap_or(0)
@@ -273,6 +294,7 @@ impl SvgDocument {
     /// Returns `false` if the node is not found, has no parent, or is already
     /// the last child.
     pub fn raise_node(&mut self, id: NodeId) -> bool {
+        self.revision.take();
         let parent_id = match self.nodes.get(&id).and_then(|n| n.parent) {
             Some(pid) => pid,
             None => return false,
@@ -298,6 +320,7 @@ impl SvgDocument {
     /// Returns `false` if the node is not found, has no parent, or is already
     /// the first child.
     pub fn lower_node(&mut self, id: NodeId) -> bool {
+        self.revision.take();
         let parent_id = match self.nodes.get(&id).and_then(|n| n.parent) {
             Some(pid) => pid,
             None => return false,
@@ -323,6 +346,7 @@ impl SvgDocument {
     /// Returns `false` if the node is not found, has no parent, or is already
     /// the last child.
     pub fn raise_to_top(&mut self, id: NodeId) -> bool {
+        self.revision.take();
         let parent_id = match self.nodes.get(&id).and_then(|n| n.parent) {
             Some(pid) => pid,
             None => return false,
@@ -350,6 +374,7 @@ impl SvgDocument {
     /// Returns `false` if the node is not found, has no parent, or is already
     /// the first child.
     pub fn lower_to_bottom(&mut self, id: NodeId) -> bool {
+        self.revision.take();
         let parent_id = match self.nodes.get(&id).and_then(|n| n.parent) {
             Some(pid) => pid,
             None => return false,
@@ -380,55 +405,33 @@ impl SvgDocument {
     /// The cloned subtree is **not** attached to any parent.  Returns `None` if
     /// the source `id` does not exist.
     pub fn deep_clone(&mut self, id: NodeId) -> Option<NodeId> {
-        // Collect the original subtree in pre-order so we can clone top-down.
+        let copies = self.copy_subtree_nodes(id)?;
+        let root = copies[0].id;
+        self.revision.take();
+        for node in copies {
+            self.nodes.insert(node.id, node);
+        }
+        Some(root)
+    }
+
+    /// Copy a subtree to detached, fully linked records, preserving all SVG
+    /// metadata and assigning fresh editor IDs. The first record is the root.
+    pub fn copy_subtree_nodes(&self, id: NodeId) -> Option<Vec<SvgNode>> {
+        self.get_node(id)?;
         let originals = self.traverse_pre_order(id);
-        if originals.is_empty() || !self.nodes.contains_key(&id) {
-            return None;
-        }
-
-        // Map from old NodeId -> new NodeId.
-        let mut id_map = HashMap::new();
-
-        for &orig_id in &originals {
-            let orig_node = self.nodes.get(&orig_id)?.clone();
-            let new_id = NodeId::new();
-            id_map.insert(orig_id, new_id);
-
-            let mut new_node = SvgNode::new(new_id, orig_node.element);
-            new_node.xml_id = orig_node.xml_id;
-            new_node.presentation = orig_node.presentation;
-            new_node.attributes = orig_node.attributes;
-            // Parent and children will be fixed up below.
-            new_node.parent = None;
-            new_node.children = Vec::new();
-
-            self.nodes.insert(new_id, new_node);
-        }
-
-        // Fix up parent and children pointers using the id_map.
-        for &orig_id in &originals {
-            let new_id = id_map[&orig_id];
-            let orig_node = self.nodes.get(&orig_id).unwrap();
-            let new_children: Vec<NodeId> = orig_node
-                .children
-                .iter()
-                .filter_map(|c| id_map.get(c).copied())
-                .collect();
-            let new_parent = orig_node.parent.and_then(|p| id_map.get(&p).copied());
-
-            if let Some(new_node) = self.nodes.get_mut(&new_id) {
-                new_node.children = new_children;
-                new_node.parent = new_parent;
-            }
-        }
-
-        // The root of the cloned subtree should have no parent.
-        let cloned_root = id_map[&id];
-        if let Some(node) = self.nodes.get_mut(&cloned_root) {
-            node.parent = None;
-        }
-
-        Some(cloned_root)
+        let ids: HashMap<_, _> = originals.iter().map(|&old| (old, NodeId::new())).collect();
+        originals
+            .into_iter()
+            .map(|old| {
+                let mut node = self.get_node(old)?.clone();
+                node.id = ids[&old];
+                node.parent = node.parent.and_then(|p| ids.get(&p).copied());
+                for child in &mut node.children {
+                    *child = *ids.get(child)?;
+                }
+                Some(node)
+            })
+            .collect()
     }
 
     // -----------------------------------------------------------------------

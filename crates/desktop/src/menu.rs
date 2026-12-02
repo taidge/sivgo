@@ -5,7 +5,7 @@ pub(super) fn editor_menu(state: AppState) -> impl Widget {
     widget(move |scope| {
         let availability = state.render_version.map(move |_| menu_availability(state));
         let mut bar = sapid::menubar("editor")
-            .theme(sapid::Theme::dark())
+            .theme(editor_theme())
             .size(sapid::Size::ExtraSmall)
             .class("glory-menu-bar")
             .name("Main menu")

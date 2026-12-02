@@ -37,14 +37,14 @@ impl Command for ReparentNodeCommand {
             self.old_index = old_index;
         }
 
-        let mut index = self
-            .new_index
-            .unwrap_or_else(|| doc.children(self.new_parent).len());
-        if self.old_parent == Some(self.new_parent) && index > self.old_index {
-            index = index.saturating_sub(1);
-        }
+        let index = match self.new_index {
+            Some(index) if self.old_parent == Some(self.new_parent) && index > self.old_index => {
+                index - 1
+            }
+            Some(index) => index,
+            None => doc.children(self.new_parent).len(),
+        };
         doc.insert_child_at(self.new_parent, self.node_id, index);
-        self.new_index = Some(index);
     }
 
     fn undo(&mut self, doc: &mut SvgDocument) {

@@ -170,3 +170,49 @@ fn malformed_hex_colors_are_rejected_not_fatal() {
         assert!(parse_svg(&src).is_ok(), "parsing must survive fill={value}");
     }
 }
+
+#[test]
+fn text_keeps_mixed_content_order_styles_and_spaces_on_each_save() {
+    let original =
+        r#"<svg><text>A &amp; <tspan fill="red">乙<tspan>C</tspan> D</tspan> 尾</text></svg>"#;
+    let mut saved = original.to_string();
+    for _ in 0..2 {
+        saved = serialize_svg(&parse_svg(&saved).unwrap());
+        let xml = roxmltree::Document::parse(&saved).unwrap();
+        let text = xml.descendants().find(|n| n.has_tag_name("text")).unwrap();
+        let children: Vec<_> = text.children().collect();
+        assert_eq!(children.len(), 3);
+        assert_eq!(children[0].text(), Some("A & "));
+        assert_eq!(children[2].text(), Some(" 尾"));
+        let span = children[1];
+        assert_eq!(span.attribute("fill"), Some("#ff0000"));
+        let inside: Vec<_> = span.children().collect();
+        assert_eq!(inside[0].text(), Some("乙"));
+        assert!(inside[1].has_tag_name("tspan"));
+        assert_eq!(inside[1].text(), Some("C"));
+        assert_eq!(inside[2].text(), Some(" D"));
+    }
+}
+
+#[test]
+fn deep_clone_preserves_mixed_text_and_namespaced_whitespace() {
+    let mut doc = parse_svg(
+        r#"<svg><text id="t" xml:space="preserve">甲  <tspan>B</tspan>  乙</text></svg>"#,
+    )
+    .unwrap();
+    let copy = doc.deep_clone(doc.find_by_xml_id("t").unwrap()).unwrap();
+    doc.get_node_mut(copy).unwrap().xml_id = Some("copy".into());
+    doc.append_child(doc.root().unwrap(), copy);
+    let xml = serialize_svg(&doc);
+    let reopened = roxmltree::Document::parse(&xml).unwrap();
+    let node = reopened
+        .descendants()
+        .find(|n| n.attribute("id") == Some("copy"))
+        .unwrap();
+    assert_eq!(
+        node.attribute(("http://www.w3.org/XML/1998/namespace", "space")),
+        Some("preserve")
+    );
+    let parts: Vec<_> = node.children().map(|n| n.text().unwrap()).collect();
+    assert_eq!(parts, ["甲  ", "B", "  乙"]);
+}

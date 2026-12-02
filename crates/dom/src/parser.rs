@@ -296,10 +296,10 @@ fn parse_element_shallow(xml_node: &XmlNode, doc: &mut SvgDocument) -> NodeId {
         "flowRoot" => SvgElement::FlowRoot(parse_flow_root_attrs(xml_node)),
         "flowRegion" => SvgElement::FlowRegion(FlowRegionAttrs {}),
         "flowPara" => SvgElement::FlowPara(FlowParaAttrs {
-            text_content: collect_text_content_normalized(xml_node),
+            text_content: collect_text_content(xml_node),
         }),
         "flowSpan" => SvgElement::FlowSpan(FlowSpanAttrs {
-            text_content: collect_text_content_normalized(xml_node),
+            text_content: collect_text_content(xml_node),
         }),
         // SVG 2 mesh gradients
         "meshGradient" | "meshgradient" => {
@@ -353,6 +353,25 @@ fn parse_element_shallow(xml_node: &XmlNode, doc: &mut SvgDocument) -> NodeId {
     let ns_decls = collect_namespace_decls(xml_node);
 
     let mut node = SvgNode::new(id, element);
+    if matches!(
+        node.element,
+        SvgElement::Text(_)
+            | SvgElement::TSpan(_)
+            | SvgElement::TextPath(_)
+            | SvgElement::FlowPara(_)
+            | SvgElement::FlowSpan(_)
+            | SvgElement::Unknown(_)
+    ) && xml_node.children().any(|c| c.is_element())
+    {
+        let mut offset = 0;
+        for child in xml_node.children() {
+            if child.is_text() {
+                offset += child.text().unwrap_or_default().len();
+            } else if child.is_element() {
+                node.text_offsets.push(offset);
+            }
+        }
+    }
     node.xml_id = xml_id;
     node.presentation = presentation;
     node.attributes = extra_attrs;
@@ -647,7 +666,7 @@ fn parse_text_attrs(n: &XmlNode) -> TextAttrs {
         font_weight: n.attribute("font-weight").and_then(FontWeight::parse),
         font_style: n.attribute("font-style").and_then(FontStyle::parse),
         text_anchor: n.attribute("text-anchor").and_then(TextAnchor::parse),
-        text_content: collect_text_content_normalized(n),
+        text_content: collect_text_content(n),
     }
 }
 
@@ -662,7 +681,7 @@ fn parse_tspan_attrs(n: &XmlNode) -> TSpanAttrs {
         font_weight: n.attribute("font-weight").and_then(FontWeight::parse),
         font_style: n.attribute("font-style").and_then(FontStyle::parse),
         text_anchor: n.attribute("text-anchor").and_then(TextAnchor::parse),
-        text_content: collect_text_content_normalized(n),
+        text_content: collect_text_content(n),
     }
 }
 
@@ -670,7 +689,7 @@ fn parse_text_path_attrs(n: &XmlNode) -> TextPathAttrs {
     TextPathAttrs {
         href: resolve_href(n),
         start_offset: parse_opt_len_attr(n, "startOffset"),
-        text_content: collect_text_content_normalized(n),
+        text_content: collect_text_content(n),
     }
 }
 
@@ -1558,6 +1577,7 @@ fn collect_namespace_decls(n: &XmlNode) -> HashMap<String, String> {
 /// Map well-known SVG namespace URIs to their conventional prefixes.
 fn ns_uri_to_prefix(uri: &str) -> &'static str {
     match uri {
+        "http://www.w3.org/XML/1998/namespace" => "xml",
         "http://www.w3.org/1999/xlink" => "xlink",
         "http://www.inkscape.org/namespaces/inkscape" => "inkscape",
         "http://sodipodi.sourceforge.net/DTD/sodipodi-0.0.dtd" => "sodipodi",

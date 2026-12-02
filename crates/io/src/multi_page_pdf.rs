@@ -1,4 +1,4 @@
-﻿//! Multi-page PDF export (17.6.4).
+//! Multi-page PDF export (17.6.4).
 //!
 //! Provides a standalone multi-page PDF exporter that takes raw SVG content
 //! strings per page and writes a valid PDF file. Unlike the document-level
@@ -6,6 +6,8 @@
 //! supports per-page dimensions.
 
 use std::path::Path;
+
+use crate::pdf::{fmt_f64, pdf_escape_string, render_content_stream, PdfWriter};
 
 /// Metadata embedded in the PDF Info dictionary.
 #[derive(Debug, Clone)]
@@ -52,116 +54,6 @@ pub struct MultiPagePdfExporter {
     pub metadata: PdfMetadata,
 }
 
-// ---------------------------------------------------------------------------
-// Internal PDF writer (mirrors the one in pdf.rs but kept self-contained)
-// ---------------------------------------------------------------------------
-
-struct PdfWriter {
-    buf: Vec<u8>,
-    offsets: Vec<usize>,
-    next_obj: u32,
-}
-
-impl PdfWriter {
-    fn new() -> Self {
-        let mut w = Self {
-            buf: Vec::new(),
-            offsets: vec![0],
-            next_obj: 1,
-        };
-        w.buf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-        w
-    }
-
-    fn reserve_obj(&mut self) -> u32 {
-        let n = self.next_obj;
-        self.next_obj += 1;
-        n
-    }
-
-    fn begin_obj(&mut self) -> u32 {
-        let n = self.next_obj;
-        self.next_obj += 1;
-        while self.offsets.len() <= n as usize {
-            self.offsets.push(0);
-        }
-        self.offsets[n as usize] = self.buf.len();
-        let header = format!("{n} 0 obj\n");
-        self.buf.extend_from_slice(header.as_bytes());
-        n
-    }
-
-    fn begin_reserved_obj(&mut self, n: u32) {
-        while self.offsets.len() <= n as usize {
-            self.offsets.push(0);
-        }
-        self.offsets[n as usize] = self.buf.len();
-        let header = format!("{n} 0 obj\n");
-        self.buf.extend_from_slice(header.as_bytes());
-    }
-
-    fn end_obj(&mut self) {
-        self.buf.extend_from_slice(b"endobj\n");
-    }
-
-    fn write_raw(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-    }
-
-    fn finish(mut self, catalog_obj: u32, info_obj: Option<u32>) -> Vec<u8> {
-        let xref_offset = self.buf.len();
-        let num_objects = self.offsets.len();
-
-        let xref_header = format!("xref\n0 {num_objects}\n");
-        self.buf.extend_from_slice(xref_header.as_bytes());
-
-        self.buf.extend_from_slice(b"0000000000 65535 f \n");
-        for i in 1..num_objects {
-            let entry = format!("{:010} 00000 n \n", self.offsets[i]);
-            self.buf.extend_from_slice(entry.as_bytes());
-        }
-
-        self.buf.extend_from_slice(b"trailer\n");
-        let mut trailer = format!("<< /Size {num_objects} /Root {catalog_obj} 0 R");
-        if let Some(info) = info_obj {
-            trailer.push_str(&format!(" /Info {info} 0 R"));
-        }
-        trailer.push_str(" >>\n");
-        self.buf.extend_from_slice(trailer.as_bytes());
-
-        let startxref = format!("startxref\n{xref_offset}\n%%EOF\n");
-        self.buf.extend_from_slice(startxref.as_bytes());
-
-        self.buf
-    }
-}
-
-/// Escape special characters in a PDF string literal.
-fn pdf_escape_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '\\' => out.push_str("\\\\"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// Format an f64 compactly for PDF output.
-fn fmt_f64(v: f64) -> String {
-    if v == v.round() && v.abs() < 1e12 {
-        format!("{}", v as i64)
-    } else {
-        format!("{:.4}", v)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    }
-}
-
 impl MultiPagePdfExporter {
     /// Create a new exporter with no pages and default metadata.
     pub fn new() -> Self {
@@ -184,7 +76,7 @@ impl MultiPagePdfExporter {
 
     /// Export the accumulated pages to a PDF file at the given `path`.
     ///
-    /// Each page's SVG content is embedded as a text stream in the
+    /// Each page's SVG is converted to drawing operators in the
     /// corresponding PDF page object. Returns an error if the file cannot
     /// be written.
     pub fn export(&self, path: &Path) -> Result<(), std::io::Error> {
@@ -209,12 +101,10 @@ impl MultiPagePdfExporter {
 
         // Write content streams and page objects.
         for (i, page) in self.pages.iter().enumerate() {
-            // Build a simple content stream. We embed the SVG content as a
-            // text comment followed by a basic drawing command placeholder.
-            // In a full implementation this would render the SVG to PDF
-            // drawing operators; here we create a valid stream with the
-            // SVG source embedded.
-            let stream_content = self.build_page_stream(page);
+            let stream_content = match sivgo_dom::parse_svg(&page.content_svg) {
+                Ok(doc) => render_content_stream(&doc, page.width, page.height),
+                Err(_) => format!("% Page {} (SVG parse error)\n", page.page_number),
+            };
             let stream_bytes = stream_content.as_bytes();
 
             let stream_obj = w.begin_obj();
@@ -272,43 +162,6 @@ impl MultiPagePdfExporter {
         w.end_obj();
 
         w.finish(catalog_obj, info_obj)
-    }
-
-    /// Build the content stream for a single page.
-    fn build_page_stream(&self, page: &PdfPage) -> String {
-        // Parse the SVG content and render drawing operators.
-        // For arbitrary SVG strings we attempt to parse through sivgo-dom;
-        // if that fails we emit a placeholder comment stream.
-        match sivgo_dom::parse_svg(&page.content_svg) {
-            Ok(doc) => {
-                // Use the existing PDF rendering infrastructure.
-                let opts = crate::pdf::PdfExportOptions {
-                    width: page.width,
-                    height: page.height,
-                    title: None,
-                    author: None,
-                };
-                // We re-use the content stream generator from the pdf module.
-                // Since render_content_stream is private, we render a full PDF
-                // and extract just the stream portion. This is expedient for
-                // now; a future refactor could expose the stream builder.
-                let full_pdf = crate::pdf::export_pdf(&doc, &opts);
-                let text = String::from_utf8_lossy(&full_pdf);
-                // Extract content between "stream\n" and "\nendstream".
-                if let Some(start) = text.find("stream\n") {
-                    let after = &text[start + 7..];
-                    if let Some(end) = after.find("\nendstream") {
-                        return after[..end].to_string();
-                    }
-                }
-                // Fallback: empty stream with a comment.
-                format!("% Page {}\n", page.page_number)
-            }
-            Err(_) => {
-                // If SVG parsing fails, embed a comment noting the failure.
-                format!("% Page {} (SVG parse error)\n", page.page_number)
-            }
-        }
     }
 
     /// Render an empty single-page PDF (used when there are no pages).
@@ -414,6 +267,56 @@ mod tests {
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("/Count 3"));
         assert!(pdf.starts_with(b"%PDF-1.4"));
+    }
+
+    fn offset_pages() -> MultiPagePdfExporter {
+        let mut pages = MultiPagePdfExporter::new();
+        for (origin, width) in [(0, 20), (20, 40)] {
+            let svg = format!(
+                r#"<svg viewBox="{origin} 10 20 20">
+                <rect x="0" y="10" width="20" height="20" fill="red"/>
+                <rect x="20" y="10" width="20" height="20" fill="blue"/>
+                <rect x="18" y="20" width="4" height="3" fill="lime"/>
+            </svg>"#
+            );
+            pages.add_page(svg, width as f64, width as f64);
+        }
+        pages
+    }
+
+    #[test]
+    fn pages_apply_distinct_viewbox_origins_scales_and_clips() {
+        let pdf = offset_pages().render_pdf();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("0 0 20 20 re W n\n1 0 0 1 0 -10 cm"));
+        assert!(text.contains("0 0 40 40 re W n\n2 0 0 2 -40 -20 cm"));
+    }
+
+    #[test]
+    #[ignore = "independent raster comparison requires Poppler pdftoppm"]
+    fn offset_pdf_pages_match_reference_pixels_with_poppler() {
+        let directory = tempfile::tempdir().unwrap();
+        let pdf = directory.path().join("pages.pdf");
+        offset_pages().export(&pdf).unwrap();
+        let status = std::process::Command::new("pdftoppm")
+            .args(["-r", "72", "-png"])
+            .arg(pdf)
+            .arg(directory.path().join("page"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let first = image::open(directory.path().join("page-1.png"))
+            .unwrap()
+            .to_rgb8();
+        let second = image::open(directory.path().join("page-2.png"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(first.dimensions(), (20, 20));
+        assert_eq!(second.dimensions(), (40, 40));
+        assert_eq!(first.get_pixel(5, 5).0, [255, 0, 0]);
+        assert_eq!(second.get_pixel(10, 10).0, [0, 0, 255]);
+        assert_eq!(first.get_pixel(19, 11).0, [0, 255, 0]);
+        assert_eq!(second.get_pixel(1, 22).0, [0, 255, 0]);
     }
 
     #[test]

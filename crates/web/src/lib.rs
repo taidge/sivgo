@@ -3,7 +3,7 @@
 //! This crate provides a REST API server that:
 //!
 //! - Manages user accounts (register / login with JWT tokens)
-//! - Stores SVG documents with version history (in-memory for now)
+//! - Stores SVG documents and version history transactionally in SQLite
 //! - Exports SVG to PNG using the `sivgo-render` pipeline
 //!
 //! # Quick start
@@ -14,7 +14,7 @@
 //! #[tokio::main]
 //! async fn main() {
 //!     let config = ServerConfig::from_env();
-//!     let store = Store::new();
+//!     let store = Store::open("sivgo.sqlite3").expect("open database");
 //!     let service = create_router(store, &config);
 //!     // ...bind and serve...
 //! }

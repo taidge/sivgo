@@ -210,17 +210,20 @@ impl Widget for Toolbar {
             for entry in entries {
                 let callback = self.on_tool_change.clone();
                 let id = entry.id;
+                let appearance = crate::appearance::EditorAppearance::current();
+                let icon_size = f64::from(appearance.tool_icon_size);
+                let theme = appearance.theme();
                 let mut style = Style::new()
                     .display(Display::Flex)
-                    .width(Length::Px(32.0))
-                    .height(Length::Px(28.0))
-                    .min_width(Length::Px(32.0))
-                    .min_height(Length::Px(28.0))
+                    .width(Length::Px(icon_size + 8.0))
+                    .height(Length::Px(icon_size + 4.0))
+                    .min_width(Length::Px(icon_size + 8.0))
+                    .min_height(Length::Px(icon_size + 4.0))
                     .padding(glory::style::Edges::all(2.0));
                 style.background = Some(if self.active_tool == id {
-                    glory::style::Color(50, 100, 165, 255)
+                    theme.accent_soft
                 } else {
-                    glory::style::Color(42, 42, 48, 255)
+                    theme.surface
                 });
                 style.align = Some(glory::style::Align::Center);
                 style.justify = Some(glory::style::Justify::Center);
@@ -238,8 +241,8 @@ impl Widget for Toolbar {
                     .fill(
                         image().source(tool_icon_uri(id)).alt(entry.label).style(
                             Style::new()
-                                .width(Length::Px(24.0))
-                                .height(Length::Px(24.0)),
+                                .width(Length::Px(icon_size))
+                                .height(Length::Px(icon_size)),
                         ),
                     )
                     .on_press(move || callback.call(id))
@@ -251,9 +254,12 @@ impl Widget for Toolbar {
 }
 
 pub(crate) fn tool_icon_uri(id: ToolId) -> String {
-    static ICONS: std::sync::OnceLock<std::collections::HashMap<ToolId, String>> =
-        std::sync::OnceLock::new();
-    ICONS
+    type Icons = std::sync::OnceLock<std::collections::HashMap<ToolId, String>>;
+    static DARK: Icons = Icons::new();
+    static LIGHT: Icons = Icons::new();
+    let appearance = crate::appearance::EditorAppearance::current();
+    let icons = if appearance.light { &LIGHT } else { &DARK };
+    icons
         .get_or_init(|| {
             tool_groups()
                 .into_iter()
@@ -275,7 +281,8 @@ fn rasterize_tool_icon(id: ToolId) -> String {
     backend.clear(sivgo_dom::Color::TRANSPARENT);
     // DocumentRenderer clears the surface to opaque white. Icons instead draw
     // only their strokes, retaining transparency over the dark tool button.
-    let paint = RenderPaint::solid(sivgo_dom::Color::new(232, 232, 236, 255));
+    let glory::style::Color(r, g, b, a) = crate::appearance::editor_theme().foreground;
+    let paint = RenderPaint::solid(sivgo_dom::Color::new(r, g, b, a));
     let stroke = StrokeStyle {
         width: 1.8,
         line_cap: LineCap::Round,

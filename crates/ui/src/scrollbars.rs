@@ -3,6 +3,7 @@
 
 use crate::Callback;
 use glory::prelude::*;
+use kartis::scales::LinearScale;
 
 /// Minimum thumb size in pixels to keep it visible and clickable.
 const MIN_THUMB_SIZE: f64 = 20.0;
@@ -16,6 +17,19 @@ struct ScrollbarMetrics {
     thumb_pos: f64,
     thumb_size_pct: f64,
     thumb_pos_pct: f64,
+    visible_length: f64,
+    document_to_track: Option<LinearScale>,
+}
+
+impl ScrollbarMetrics {
+    /// Center the viewport at the pointer and keep the document ends visible.
+    fn centered_offset(&self, position: f64) -> f64 {
+        let Some(scale) = self.document_to_track else {
+            return 0.0;
+        };
+        let max_offset = scale.domain[1] - self.visible_length;
+        (scale.invert(position) - self.visible_length * 0.5).clamp(0.0, max_offset)
+    }
 }
 
 fn scrollbar_metrics(
@@ -28,8 +42,13 @@ fn scrollbar_metrics(
     let zoom = zoom.max(0.000_001);
     let visible_length = track_length / zoom;
     let total = document_length.max(visible_length);
-    let thumb_ratio = (visible_length / total).min(1.0);
-    let thumb_size = (thumb_ratio * track_length)
+    // Use the same document-to-track scale for sizing the thumb and for
+    // converting pointer positions back into document space during a drag.
+    let document_to_track = LinearScale::new([0.0, total], [0.0, track_length])
+        .ok()
+        .map(|scale| scale.clamped(true));
+    let thumb_size = document_to_track
+        .map_or(track_length, |scale| scale.map(visible_length))
         .max(MIN_THUMB_SIZE)
         .min(track_length);
     let available_track = (track_length - thumb_size).max(0.0);
@@ -45,17 +64,9 @@ fn scrollbar_metrics(
         thumb_pos,
         thumb_size_pct: thumb_size / track_length * 100.0,
         thumb_pos_pct: thumb_pos / track_length * 100.0,
+        visible_length,
+        document_to_track,
     }
-}
-
-/// Compute the visible length (in document coords) and the maximum document
-/// offset for a scrollbar axis. Shared by both scrollbar components to derive
-/// the click-to-scroll target.
-fn scroll_extents(track_length: f64, document_length: f64, zoom: f64) -> (f64, f64, f64) {
-    let visible_length = track_length.max(1.0) / zoom.max(0.000_001);
-    let total = document_length.max(visible_length);
-    let max_doc_offset = (total - visible_length).max(0.0);
-    (visible_length, total, max_doc_offset)
 }
 
 #[cfg(test)]
@@ -195,10 +206,8 @@ fn scrollbar(
                     if actual_length <= 0.0 {
                         return;
                     }
-                    let (visible, total, max_offset) =
-                        scroll_extents(actual_length, document, zoom);
-                    let offset =
-                        (position / actual_length * total - visible / 2.0).clamp(0.0, max_offset);
+                    let actual = scrollbar_metrics(actual_length, document, pan, zoom);
+                    let offset = actual.centered_offset(position);
                     let next_pan = -offset * zoom;
                     preview.revise(|value| {
                         *value = scrollbar_metrics(actual_length, document, next_pan, zoom)
@@ -275,6 +284,22 @@ mod tests {
         assert!((metrics.thumb_pos - 25.0).abs() < f64::EPSILON);
         assert!((metrics.thumb_size_pct - 50.0).abs() < f64::EPSILON);
         assert!((metrics.thumb_pos_pct - 25.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn scrollbar_clicks_invert_the_track_scale_and_clamp_at_document_ends() {
+        let metrics = scrollbar_metrics(200.0, 1000.0, -240.0, 2.0);
+        assert_eq!(metrics.thumb_size, 20.0);
+        assert_eq!(metrics.centered_offset(100.0), 450.0);
+        assert_eq!(metrics.centered_offset(-20.0), 0.0);
+        assert_eq!(metrics.centered_offset(220.0), 900.0);
+        let minimum_thumb = scrollbar_metrics(100.0, 1000.0, 0.0, 1.0);
+        assert_eq!(minimum_thumb.thumb_size, 20.0);
+        assert_eq!(minimum_thumb.centered_offset(75.0), 700.0);
+        assert_eq!(
+            scrollbar_metrics(200.0, 50.0, 0.0, 1.0).centered_offset(150.0),
+            0.0
+        );
     }
 
     #[test]

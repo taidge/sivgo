@@ -23,6 +23,7 @@ use wingy::{
 
 #[derive(Debug, Clone)]
 pub enum NativeInput {
+    SystemTheme(bool),
     BackgroundReady,
     PointerDown {
         x: f64,
@@ -482,6 +483,16 @@ impl ApplicationHandler for EditorShell {
         let ids: Vec<_> = self.inner.windows.keys().copied().collect();
         for id in ids {
             self.resize(id);
+            if let Some(theme) = self
+                .inner
+                .windows
+                .get(&id)
+                .and_then(|view| view.window.theme())
+            {
+                (self.input.borrow_mut())(NativeInput::SystemTheme(
+                    theme == wingy::window::Theme::Light,
+                ));
+            }
         }
         self.commands(event_loop);
     }
@@ -489,6 +500,11 @@ impl ApplicationHandler for EditorShell {
         self.inner.destroy_surfaces(event_loop);
     }
     fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let WindowEvent::ThemeChanged(theme) = &event {
+            (self.input.borrow_mut())(NativeInput::SystemTheme(
+                *theme == wingy::window::Theme::Light,
+            ));
+        }
         if matches!(event, WindowEvent::CloseRequested) && !(self.close)() {
             return;
         }

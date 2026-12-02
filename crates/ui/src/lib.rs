@@ -24,6 +24,7 @@
 //! * [`resources_panel::ResourcesPanel`] -- document resource listing and cleanup
 
 pub mod align_panel;
+pub mod appearance;
 pub mod canvas;
 pub mod color_bar;
 pub(crate) mod controls;

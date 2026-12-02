@@ -73,6 +73,11 @@ impl TinySkiaBackend {
         &self.pixmap
     }
 
+    /// Consume the main surface and return its premultiplied RGBA bytes.
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.pixmap.take()
+    }
+
     // -- internal helpers ----------------------------------------------------
 
     /// Build a `tiny_skia::Paint` from our `RenderPaint`, applying current opacity.

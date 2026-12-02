@@ -554,7 +554,7 @@ fn extract_vector_runs(stream: &[u8], scale: f64, page_height: f64) -> Vec<PdfPa
                 stack.clear();
             }
             "l" => {
-                if stack.len() >= 2 {
+                if !path.is_empty() && stack.len() >= 2 {
                     path.line_to(pdf_point(
                         stack[stack.len() - 2],
                         stack[stack.len() - 1],
@@ -565,7 +565,7 @@ fn extract_vector_runs(stream: &[u8], scale: f64, page_height: f64) -> Vec<PdfPa
                 stack.clear();
             }
             "c" => {
-                if stack.len() >= 6 {
+                if !path.is_empty() && stack.len() >= 6 {
                     path.curve_to(
                         pdf_point(
                             stack[stack.len() - 6],
@@ -590,7 +590,9 @@ fn extract_vector_runs(stream: &[u8], scale: f64, page_height: f64) -> Vec<PdfPa
                 stack.clear();
             }
             "h" => {
-                path.close();
+                if !path.is_empty() {
+                    path.close();
+                }
                 stack.clear();
             }
             "f" | "F" | "f*" => {

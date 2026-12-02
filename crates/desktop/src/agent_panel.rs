@@ -406,12 +406,12 @@ pub(super) fn panel(state: AppState) -> impl Widget {
                             ..UiStyle::default()
                         }),
                     sapid::action_icon("AI provider settings")
-                        .theme(sapid::Theme::dark())
+                        .theme(editor_theme())
                         .size(sapid::Size::ExtraSmall)
                         .icon(EditorIcon::Settings.widget())
                         .on_press(move || settings.revise(|open| *open = !*open)),
                     sapid::close_button()
-                        .theme(sapid::Theme::dark())
+                        .theme(editor_theme())
                         .size(sapid::Size::ExtraSmall)
                         .name("Close AI Agent")
                         .on_press(move || agent.toggle(state)),
@@ -421,7 +421,7 @@ pub(super) fn panel(state: AppState) -> impl Widget {
                     .content("Sending shares this drawing and recent chat with your provider."),
                 conversation(state, settings),
                 sapid::text_field()
-                    .theme(sapid::Theme::dark())
+                    .theme(editor_theme())
                     .name("Edit instruction")
                     .placeholder("E.g. add a blue circle in the center")
                     .multiline(true)
@@ -433,7 +433,7 @@ pub(super) fn panel(state: AppState) -> impl Widget {
                     .on_value_change(move |value| agent.prompt.revise(|prompt| *prompt = value)),
                 row().style(row_style().gap(6.0)).fill((
                     sapid::button()
-                        .theme(sapid::Theme::dark())
+                        .theme(editor_theme())
                         .size(sapid::Size::ExtraSmall)
                         .label("Send")
                         .left_section(EditorIcon::Send.widget())
@@ -443,14 +443,14 @@ pub(super) fn panel(state: AppState) -> impl Widget {
                         agent.session.map(|session| session.pending.is_some()),
                         move || {
                             sapid::action_icon("Stop AI request")
-                                .theme(sapid::Theme::dark())
+                                .theme(editor_theme())
                                 .size(sapid::Size::ExtraSmall)
                                 .icon(EditorIcon::Stop.widget())
                                 .on_press(move || agent.cancel())
                         },
                     ),
                     sapid::button()
-                        .theme(sapid::Theme::dark())
+                        .theme(editor_theme())
                         .size(sapid::Size::ExtraSmall)
                         .label("New chat")
                         .left_section(EditorIcon::NewChat.widget())
@@ -599,13 +599,13 @@ fn proposal_card(state: AppState) -> impl Widget {
                 ),
             row().style(row_style().gap(6.0)).fill((
                 sapid::button()
-                    .theme(sapid::Theme::dark())
+                    .theme(editor_theme())
                     .size(sapid::Size::ExtraSmall)
                     .label("Apply edit")
                     .left_section(EditorIcon::Check.widget())
                     .on_press(move || agent.apply(state)),
                 sapid::button()
-                    .theme(sapid::Theme::dark())
+                    .theme(editor_theme())
                     .size(sapid::Size::ExtraSmall)
                     .variant(sapid::ButtonVariant::Secondary)
                     .label("Discard")
@@ -621,7 +621,7 @@ fn proposal_card(state: AppState) -> impl Widget {
 
 fn provider_field(label: &'static str, value: Cage<String>, secret: bool) -> impl Widget {
     let input = sapid::text_field()
-        .theme(sapid::Theme::dark())
+        .theme(editor_theme())
         .size(sapid::Size::ExtraSmall)
         .name(label)
         .default_value(value.get_untracked())

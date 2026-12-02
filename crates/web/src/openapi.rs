@@ -221,11 +221,12 @@ pub fn generate_openapi_spec() -> String {
                 "get": {
                     "summary": "List documents owned by the authenticated user",
                     "operationId": "listDocuments",
+                    "parameters":[{"$ref":"#/components/parameters/ListLimit"},{"$ref":"#/components/parameters/ListOffset"},{"$ref":"#/components/parameters/IncludeContent"}],
                     "tags": ["documents"],
                     "security": [{ "bearerAuth": [] }],
                     "responses": {
                         "200": {
-                            "description": "List of documents",
+                            "description": "Paged document metadata, ordered by creation time and id. SVG content is opt-in.",
                             "content": {
                                 "application/json": {
                                     "schema": {
@@ -268,6 +269,7 @@ pub fn generate_openapi_spec() -> String {
             "/api/v1/documents/{id}": {
                 "get": {
                     "summary": "Get a document by id",
+                    "description": "Available to the owner and recipients of active direct View or Edit shares.",
                     "operationId": "getDocument",
                     "tags": ["documents"],
                     "security": [{ "bearerAuth": [] }],
@@ -293,6 +295,7 @@ pub fn generate_openapi_spec() -> String {
                 },
                 "put": {
                     "summary": "Update a document",
+                    "description": "The owner or an active direct Edit recipient must supply the revision from the most recent read or save.",
                     "operationId": "updateDocument",
                     "tags": ["documents"],
                     "security": [{ "bearerAuth": [] }],
@@ -313,7 +316,14 @@ pub fn generate_openapi_spec() -> String {
                         }
                     },
                     "responses": {
-                        "200": { "description": "Document updated" },
+                        "200": {
+                            "description": "Document with its new revision",
+                            "content": {
+                                "application/json": { "schema": { "$ref": "#/components/schemas/Document" } }
+                            }
+                        },
+                        "409": {"description":"Stale revision"},
+                        "428": {"description":"Missing base_revision"},
                         "404": { "description": "Not found" }
                     }
                 },
@@ -343,6 +353,7 @@ pub fn generate_openapi_spec() -> String {
                     "tags": ["documents"],
                     "security": [{ "bearerAuth": [] }],
                     "parameters": [
+                        {"$ref":"#/components/parameters/ListLimit"},{"$ref":"#/components/parameters/ListOffset"},{"$ref":"#/components/parameters/IncludeContent"},
                         {
                             "name": "id",
                             "in": "path",
@@ -352,7 +363,7 @@ pub fn generate_openapi_spec() -> String {
                     ],
                     "responses": {
                         "200": {
-                            "description": "List of versions",
+                            "description": "Paged version metadata, oldest first. SVG content is opt-in.",
                             "content": {
                                 "application/json": {
                                     "schema": {
@@ -363,6 +374,14 @@ pub fn generate_openapi_spec() -> String {
                             }
                         }
                     }
+                }
+            },
+            "/api/v1/documents/{id}/versions/{version}": {
+                "get": {
+                    "operationId":"getVersion","summary":"Get one complete SVG revision","tags":["documents"],"security":[{"bearerAuth":[]}],
+                    "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},
+                                  {"name":"version","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
+                    "responses":{"200":{"description":"Full version","content":{"application/json":{"schema":{"$ref":"#/components/schemas/DocumentVersion"}}}},"404":{"description":"Not found"}}
                 }
             },
             "/api/v1/documents/{id}/shares": {
@@ -764,6 +783,11 @@ pub fn generate_openapi_spec() -> String {
             }
         },
         "components": {
+            "parameters": {
+                "ListLimit":{"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":100,"default":50}},
+                "ListOffset":{"name":"offset","in":"query","schema":{"type":"integer","minimum":0,"default":0}},
+                "IncludeContent":{"name":"include_content","in":"query","description":"Include full SVG bodies for legacy clients.","schema":{"type":"boolean","default":false}}
+            },
             "securitySchemes": {
                 "bearerAuth": {
                     "type": "http",
@@ -838,6 +862,7 @@ pub fn generate_openapi_spec() -> String {
                 "Document": {
                     "type": "object",
                     "properties": {
+                        "revision":{"type":"integer","format":"int64"},
                         "id": { "type": "string", "format": "uuid" },
                         "owner_id": { "type": "string", "format": "uuid" },
                         "title": { "type": "string" },
@@ -866,7 +891,9 @@ pub fn generate_openapi_spec() -> String {
                 },
                 "UpdateDocumentRequest": {
                     "type": "object",
+                    "required":["base_revision"],
                     "properties": {
+                        "base_revision":{"type":"integer","format":"int64","minimum":1},
                         "title": { "type": "string" },
                         "svg_content": { "type": "string" }
                     }
@@ -1006,6 +1033,7 @@ mod tests {
             "/api/v1/documents",
             "/api/v1/documents/{id}",
             "/api/v1/documents/{id}/versions",
+            "/api/v1/documents/{id}/versions/{version}",
             "/api/v1/documents/{id}/shares",
             "/api/v1/documents/{id}/shares/{share_id}",
             "/api/v1/shared/{token}",
